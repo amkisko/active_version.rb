@@ -19,8 +19,6 @@ module ActiveVersion
           self.audit_context = nil
 
           if auditing_enabled
-            attrs[:associated] = send(audit_associated_with) unless audit_associated_with.nil?
-
             attrs[:comment] = captured_comment
 
             run_callbacks(:audit) do
@@ -56,11 +54,13 @@ module ActiveVersion
               # Map comment
               if attrs[:comment].present?
                 comment_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :comment)
-                insert_attrs[comment_column] = attrs[:comment]
+                insert_attrs[comment_column] = attrs[:comment] if audit_class.columns_hash.key?(comment_column.to_s)
               end
 
               captured_context.merge!(capture.context) if capture
-              insert_attrs[capture ? context_column : :audited_context] = captured_context if captured_context.any?
+              if captured_context.any? && audit_class.columns_hash.key?(context_column.to_s)
+                insert_attrs[capture ? context_column : :audited_context] = captured_context
+              end
 
               # Set polymorphic association
               # In before_update, the record should already have an ID
@@ -80,7 +80,7 @@ module ActiveVersion
 
               # Set user from RequestStore or config
               user_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :user)
-              if user_column && !insert_attrs.key?(user_column)
+              if user_column && audit_class.columns_hash.key?(user_column.to_s) && !insert_attrs.key?(user_column)
                 user = ActiveVersion::RequestStore.audited_user if defined?(ActiveVersion::RequestStore)
                 user ||= begin
                   user_method = ActiveVersion.config.current_user_method
@@ -108,8 +108,7 @@ module ActiveVersion
                 insert_attrs[address_column] = ActiveVersion::RequestStore.remote_address if defined?(ActiveVersion::RequestStore)
               end
 
-              insert_attrs[:created_at] ||= Time.current
-              insert_attrs[:updated_at] ||= insert_attrs[:created_at]
+              add_audit_metadata(insert_attrs, Time.current)
 
               if capture
                 group = [auditable_type_column, auditable_type, version_column]
@@ -136,6 +135,55 @@ module ActiveVersion
               )
             end
           end
+        end
+
+        def add_audit_metadata(values, timestamp)
+          columns = audit_class.columns_hash
+          values[:created_at] = timestamp if columns.key?("created_at")
+          values[:updated_at] = timestamp if columns.key?("updated_at")
+
+          name = current_audited_options[:associated_with]
+          return unless name
+
+          prefix = audit_class.audit_column_for(:associated)&.to_s&.delete_suffix("_id")
+          return unless prefix
+
+          id_column = "#{prefix}_id"
+          type_column = "#{prefix}_type"
+          return unless columns.key?(id_column) && columns.key?(type_column)
+
+          reflection = audit_parent_reflection(name)
+          if reflection
+            destroying = values[:action] == "destroy"
+            id = audit_parent_key(reflection.foreign_key, destroying)
+            type = reflection.polymorphic? ? audit_parent_key(reflection.foreign_type, destroying) : reflection.klass.polymorphic_name
+          else
+            parent = send(name)
+            id = parent&.id
+            type = parent&.class&.polymorphic_name
+          end
+          return unless id && type
+
+          values[id_column] = id
+          values[type_column] = type
+        end
+
+        # A direct belongs_to stores the parent's identity on the source itself.
+        def audit_parent_reflection(name)
+          reflection = self.class.reflect_on_association(name)
+          return unless reflection&.belongs_to? && !reflection.scope && !reflection.options[:primary_key]
+          return if reflection.foreign_key.is_a?(Array)
+
+          reflection
+        end
+
+        def audit_parent_key(column, destroying)
+          stored = @active_version_history_before
+          return stored[column] if stored&.key?(column) && (destroying || !has_attribute?(column))
+          return attribute_in_database(column) if destroying
+          return self[column] unless stored&.key?(column) && partial_updates?
+
+          will_save_change_to_attribute?(column) ? self[column] : stored[column]
         end
 
         # One retry on unique (version) collision. Each insert uses a savepoint so

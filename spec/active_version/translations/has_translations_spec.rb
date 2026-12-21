@@ -1,7 +1,9 @@
 require "spec_helper"
 
 RSpec.describe ActiveVersion::Translations::HasTranslations do
-  # This is a basic structure test - full integration tests would require database setup
+  before(:all) { DatabaseHelper.setup }
+  after(:all) { DatabaseHelper.teardown }
+
   let(:model_class) do
     Class.new(ApplicationRecord) do
       include ActiveVersion::Translations::HasTranslations

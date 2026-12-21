@@ -21,7 +21,8 @@ end
 
 revisions = ARGV.delete("--revisions")
 capture = ARGV.delete("--capture")
-abort "choose one batch mode" if revisions && capture
+associated = ARGV.delete("--associated")
+abort "choose one batch mode" if [revisions, capture, associated].compact.size > 1
 size = Integer(ARGV.fetch(0))
 abort "expected a positive batch size" unless size.positive?
 ActiveRecord::Base.establish_connection(adapter: "sqlite3", database: ":memory:")
@@ -36,7 +37,21 @@ if capture
   end
 end
 connection = PostAudit.connection
-posts = Array.new(capture ? 0 : size) { |i| Post.create!(title: "post #{i}", body: "old") }
+posts = if associated
+  connection.add_reference :post_audits, :associated, polymorphic: true
+  PostAudit.reset_column_information
+  class BatchTranslation < ApplicationRecord
+    self.table_name = "post_translations"
+    belongs_to :post
+    include ActiveVersion::Audits::HasAudits
+
+    has_audits as: PostAudit, associated_with: :post
+  end
+  Post.insert_all!(Array.new(size) { |i| {title: "post #{i}"} })
+  Post.ids.map { |id| BatchTranslation.create!(post_id: id, locale: "fi", body: "old") }
+else
+  Array.new(capture ? 0 : size) { |i| Post.create!(title: "post #{i}", body: "old") }
+end
 posts.each { |post| post.body = "new" }
 build = []
 insert = []
@@ -105,6 +120,11 @@ connection.transaction do
     abort "wrong history" unless CapturePost.count == size * 22 && PostAudit.count == size * 22 && PostAudit.where(version: 1).distinct.count(:auditable_id) == size * 22
   else
     abort "wrong history" unless PostAudit.count == size * 23 && PostAudit.where(version: 23).count == size
+    if associated
+      expected = posts.map { |post| [post.id, post.post_id, "Post"] }
+      actual = PostAudit.distinct.order(:auditable_id).pluck(:auditable_id, :associated_id, :associated_type)
+      abort "wrong parents" unless actual == expected
+    end
   end
   bytes = connection.select_value("PRAGMA page_size") * connection.select_value("PRAGMA page_count")
   puts JSON.generate([size, reads, objects, cpu.round(3), wall.round(3), *percentiles(build, insert), bytes])

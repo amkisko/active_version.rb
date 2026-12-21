@@ -143,11 +143,7 @@ module ActiveVersion
               send(:belongs_to, user_column.to_s.gsub("_id", "").to_sym, polymorphic: true, optional: true)
             end
 
-            # Set up associated model (if configured)
-            associated_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :associated)
-            if associated_column
-              send(:belongs_to, associated_column.to_s.gsub("_id", "").to_sym, polymorphic: true, optional: true)
-            end
+            setup_associated
           rescue NameError
             # Source class not yet defined, will be set up later
           rescue *ActiveVersion::Runtime.active_record_connection_errors => error
@@ -404,12 +400,22 @@ module ActiveVersion
           @audited_classes ||= {}
           @audited_classes[name] ||= Set.new
           @audited_classes[name] << audited_class
+          setup_associated
 
           # A destination can load before its source declares a non-primary key.
           if (@defer_auditable || audited_class.audited_options&.dig(:identity_resolver)) && audited_class.name == source_name.to_s.classify
             setup_auditable(audited_class)
           end
         end
+
+        def setup_associated
+          column = audit_column_for(:associated)
+          return unless column
+
+          association = column.to_s.delete_suffix("_id").to_sym
+          belongs_to association, polymorphic: true, optional: true unless reflect_on_association(association)
+        end
+        private :setup_associated
 
         def setup_auditable(source)
           column = ActiveVersion.column_mapper.column_for(source, :audits, :auditable)

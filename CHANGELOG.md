@@ -1,5 +1,11 @@
 # CHANGELOG
 
+## Unreleased
+
+- Record the parent selected by `associated_with` in callbacks, generated SQL and audit batches. Include related events in `own_and_associated_audits` when the parent columns have custom names.
+- Write audits to tables with only `created_at` and skip optional metadata when its columns are absent.
+- Preserve nested translations when creating a record. Use the supplied default translation in either input order and generate one only when missing.
+
 ## 2.2.0 (2026-12-21)
 
 - Serialize competing audit batches and update or destroy callbacks on the same persisted row at PostgreSQL `READ COMMITTED`. For separately generated SQL, hold the source lock from generation through commit.

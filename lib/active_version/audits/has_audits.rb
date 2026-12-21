@@ -662,7 +662,6 @@ module ActiveVersion
           audited_changes: (action == "update") ? audited_changes : audited_attributes,
           comment: audit_comment
         }
-        attrs[:associated] = send(audit_associated_with) unless audit_associated_with.nil?
 
         # Build attributes for SQL generation (avoid dangerous attribute error)
         changes_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :changes)
@@ -684,16 +683,15 @@ module ActiveVersion
             changes[attr.to_sym] = value
           end
         end
-        changes[comment_column] = attrs[:comment] if attrs[:comment].present?
+        changes[comment_column] = attrs[:comment] if attrs[:comment].present? && audit_class.columns_hash.key?(comment_column.to_s)
         context = ActiveVersion::Audits.context
         context.merge!(audit_context.stringify_keys) if audit_context.is_a?(Hash)
-        changes[context_column] = context if context.any?
+        changes[context_column] = context if context.any? && audit_class.columns_hash.key?(context_column.to_s)
         owner = active_version_audit_identity_map
         owner["#{auditable_column}_type"] = active_version_auditable_type
         changes.merge!(owner)
         changes[version_column] = (action == "create") ? 1 : audit_class.where(owner).maximum(version_column).to_i + 1
-        changes[:created_at] = Time.current
-        changes[:updated_at] = Time.current
+        add_audit_metadata(changes, Time.current)
 
         sql = HistorySQL.insert_audits(audit_class, [changes])
 
@@ -705,9 +703,15 @@ module ActiveVersion
 
       # Get own and associated audits
       def own_and_associated_audits
-        audit_class.unscoped.where(auditable: self)
-          .or(audit_class.unscoped.where(associated: self))
-          .order(created_at: :desc)
+        scope = audit_class.unscoped
+        owner = active_version_audit_identity_map
+        owner["#{audit_class.audit_column_for(:auditable)}_type"] = active_version_auditable_type
+        rows = scope.where(owner)
+        prefix = audit_class.audit_column_for(:associated)&.to_s&.delete_suffix("_id")
+        if prefix && audit_class.columns_hash.key?("#{prefix}_id") && audit_class.columns_hash.key?("#{prefix}_type")
+          rows = rows.or(scope.where(prefix => self))
+        end
+        audit_class.columns_hash.key?("created_at") ? rows.order(created_at: :desc) : rows
       end
 
       # Temporarily disable auditing
@@ -831,8 +835,8 @@ module ActiveVersion
       end
 
       def active_version_audit_identity_columns
-        configured = audited_options[:identity_columns]
-        return Array(configured).map(&:to_s) if configured.present?
+        configured = current_audited_options[:identity_columns]
+        return Array(configured).map { |column| column.to_s.dup } if configured.present?
 
         auditable_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :auditable)
         ["#{auditable_column}_id"]
@@ -840,8 +844,11 @@ module ActiveVersion
 
       def active_version_audit_identity_map
         columns = active_version_audit_identity_columns
-        values = active_version_audit_identity_values
-
+        values = if columns.one? && !current_audited_options[:identity_resolver]
+          id
+        else
+          active_version_audit_identity_values
+        end
         ActiveVersion::Identity.resolve(columns, values)
       end
 

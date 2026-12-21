@@ -155,14 +155,18 @@ module ActiveVersion
           else
             attrs.merge!(record.send(:audited_attributes).slice(*column_names))
           end
-          attrs[:comment] = record.audit_comment if record.respond_to?(:audit_comment) && record.audit_comment.present?
+          if record.respond_to?(:audit_comment) && record.audit_comment.present?
+            comment_column = audit_column_for(:comment)
+            attrs[comment_column] = record.audit_comment if columns_hash.key?(comment_column.to_s)
+          end
 
           # Merge context
           context = ActiveVersion::Audits.context
           instance_context = record.audit_context if record.respond_to?(:audit_context)
           context.merge!(instance_context.stringify_keys) if instance_context.is_a?(Hash)
           context.merge!(options[:context]) if options[:context]
-          attrs[audit_column_for(:context)] = context if context.any?
+          context_column = audit_column_for(:context)
+          attrs[context_column] = context if context.any? && columns_hash.key?(context_column.to_s)
 
           # Set polymorphic association
           auditable_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :auditable)
@@ -184,19 +188,19 @@ module ActiveVersion
 
           # Set user if available
           user_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :user)
-          if user_column && defined?(ActiveVersion::RequestStore) && ActiveVersion::RequestStore.audited_user
+          if user_column && columns_hash.key?(user_column.to_s) && defined?(ActiveVersion::RequestStore) && ActiveVersion::RequestStore.audited_user
             user = ActiveVersion::RequestStore.audited_user
             if user.respond_to?(:id)
               attrs[user_column] = user.id
               if user_column.to_s.end_with?("_id") && user.respond_to?(:class)
-                attrs[user_column.to_s.delete_suffix("_id") + "_type"] = user.class.name
+                type_column_name = user_column.to_s.delete_suffix("_id") + "_type"
+                attrs[type_column_name] = user.class.name if columns_hash.key?(type_column_name)
               end
             end
             # If user doesn't have id method, skip setting user column
           end
 
-          # Set timestamps
-          attrs[:created_at] = attrs[:updated_at] = timestamp
+          record.send(:add_audit_metadata, attrs, timestamp)
 
           version_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :version)
           group = [type_column, attrs[type_column], version_column]

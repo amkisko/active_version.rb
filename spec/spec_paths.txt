@@ -33,6 +33,7 @@ spec/integration/schema_changes_spec.rb
 spec/integration/separate_tables_spec.rb
 spec/integration/table_storage_without_changes_column_spec.rb
 spec/integration/wide_trigger_spec.rb
+spec/integration/write_replication_spec.rb
 spec/active_version/adapters/active_record/audits_spec.rb
 spec/active_version/adapters/active_record/base_spec.rb
 spec/active_version/adapters/active_record/revisions_spec.rb

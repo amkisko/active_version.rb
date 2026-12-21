@@ -222,6 +222,8 @@ module ActiveVersion
       private
 
       def update_source_version
+        return if self[self.class.locale_column_name].to_s == I18n.default_locale.to_s
+
         source = send(self.class.source_name)
         return unless source
 

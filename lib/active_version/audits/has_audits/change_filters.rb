@@ -49,6 +49,7 @@ module ActiveVersion
         end
 
         def audit_update_columns(columns, options)
+          columns = include_audit_parent_keys(columns, options)
           if options[:storage].to_sym == :mirror_columns
             columns |= (audit_class.column_names & self.class.column_names) - non_audited_columns(options)
           end
@@ -60,11 +61,21 @@ module ActiveVersion
           columns | revision_payload_columns
         end
 
+        def include_audit_parent_keys(columns, options)
+          name = options[:associated_with]
+          reflection = audit_parent_reflection(name) if name
+          return columns unless reflection
+
+          columns | [reflection.foreign_key, reflection.foreign_type].compact
+        end
+
         def audited_attributes(destroying: false)
           options = audited_options
           attrs = filter_audit_columns(attributes, options)
           if destroying
-            previous = history_before_write(options[:identity_resolver]) { self.class.column_names - non_audited_columns(options) }
+            previous = history_before_write(options[:identity_resolver]) do
+              include_audit_parent_keys(self.class.column_names - non_audited_columns(options), options)
+            end
             attrs.merge!(previous ? filter_audit_columns(previous, options) : attributes_in_database.slice(*attrs.keys))
           end
           redact_values(normalize_enum_changes(attrs), options, pairs: false)

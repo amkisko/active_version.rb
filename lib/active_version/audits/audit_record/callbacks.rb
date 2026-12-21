@@ -44,7 +44,7 @@ module ActiveVersion
           rescue NameError
             ActiveVersion.config.audit_user_column
           end
-          return unless user_column
+          return unless user_column && self.class.columns_hash.key?(user_column.to_s)
 
           # Try to get user from RequestStore first (like audited)
           user = ActiveVersion::RequestStore.audited_user if defined?(ActiveVersion::RequestStore)
@@ -98,7 +98,7 @@ module ActiveVersion
           rescue NameError
             ActiveVersion.config.audit_context_column
           end
-          return unless context_column
+          return unless context_column && self.class.columns_hash.key?(context_column.to_s)
 
           # Context should already be set during creation via write_audit
           # This callback ensures it's set if it wasn't set during creation

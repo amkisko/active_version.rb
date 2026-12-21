@@ -117,6 +117,7 @@ module ActiveVersion
         # Callbacks
         before_validation :copy_values_from_translation, if: :respond_to_copy_values?
 
+        around_save :with_translation_autosave, if: :new_record?
         after_create :update_default_translation
 
         # Register with version registry
@@ -238,12 +239,29 @@ module ActiveVersion
       end
       private :translation_candidates
 
-      # Update default translation after create
+      # The source and its nested translations can all request the same default.
+      def with_translation_autosave
+        previous = @default_translation_checked
+        @default_translation_checked = false
+        yield
+      ensure
+        @default_translation_checked = previous
+      end
+      private :with_translation_autosave
+
       def update_default_translation
+        return if @default_translation_checked
+        @default_translation_checked = true if @default_translation_checked == false
+
         translation_class = self.class.translation_class
         locale_column = translation_class.locale_column_name
+        # Autosave may not have assigned the source key to the nested rows yet.
+        copies = association(:translations)
+        default = I18n.default_locale.to_s
+        return if copies.target.any? { |row| row.new_record? && !row.marked_for_destruction? && row[locale_column].to_s == default }
+
         translation = translation_class.find_or_initialize_by(
-          active_version_translation_identity_map.merge(locale_column => I18n.default_locale)
+          active_version_translation_identity_map.merge(locale_column => default)
         )
         return if translation.persisted?
 
@@ -261,7 +279,7 @@ module ActiveVersion
           )
         )
         translation.save!
-        translations.reset
+        copies.add_to_target(translation) if copies.loaded?
       end
 
       def active_version_translation_identity_map
