@@ -52,48 +52,25 @@ RSpec.describe "ActiveVersion Custom Fields Integration", type: :integration do
   end
 
   describe "custom audit options" do
-    it "supports only option to audit specific attributes" do
-      # Create initial record
-      post = Post.create!(title: "Hello", body: "World")
-      expect(post.audits.count).to eq(1)
+    it "limits snapshots and changes to allowed fields, including virtual attributes" do
+      model = Class.new(ApplicationRecord) do
+        self.table_name = "posts"
+        attribute :draft, :string
+        include ActiveVersion::Audits::HasAudits
 
-      # Update with actual changes using save! to ensure persistence
-      post.title = "Updated"
-      post.body = "Changed"
-      post.save!
-
-      # Reload to get fresh audit count
-      post.reload
-      expect(post.audits.count).to eq(2)
-
-      # Verify update audit exists
-      audit = post.audits.order(version: :asc).last
-      expect(audit).to be_present
-      expect(audit.action).to eq("update")
-      expect(audit.version).to eq(2)
-      # Should only audit title if configured with only: [:title]
+        has_audits as: PostAudit, class_name: "Post", only: :title
+      end
+      post = model.create!(title: "one", draft: "private")
+      post.update!(title: "two", draft: "hidden")
+      expect(post.audits.order(:version).map { |audit| audit.audited_changes.keys }).to eq([["title"], ["title"]])
     end
 
-    it "supports except option to exclude attributes" do
-      # Create initial record
-      post = Post.create!(title: "Hello", body: "World")
-
-      # Update with actual changes
-      post.title = "Updated"
-      post.body = "Changed"
-      post.save!
-
-      # Reload to get fresh audit
-      post.reload
-      audit = post.audits.order(version: :asc).last
-      expect(audit).to be_present
-      expect(audit.action).to eq("update")
-      # Should exclude body if configured with except: [:body]
-    end
-
-    it "supports comment_required option" do
-      # This would require audit_comment to be present
-      # Implementation depends on has_audits configuration
+    it "applies scoped exclusions to an already audited instance" do
+      post = Post.create!(title: "first", body: "old")
+      Post.with_audited_options(except: :body) { post.update!(title: "second", body: "hidden") }
+      expect(post.audits.last.audited_changes.keys).to eq(["title"])
+      post.update!(body: "visible")
+      expect(post.audits.last.audited_changes.keys).to eq(["body"])
     end
   end
 

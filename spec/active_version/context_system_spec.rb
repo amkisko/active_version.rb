@@ -64,6 +64,34 @@ RSpec.describe "ActiveVersion Context System", type: :integration do
       end
     end
 
+    it "isolates interleaved context blocks on the same thread" do
+      first = Fiber.new { ActiveVersion.with_context(actor: "one", transactional: false) { Fiber.yield } }
+      first.resume
+      expect(ActiveVersion.context).to be_empty
+    ensure
+      first.resume if first.alive?
+    end
+
+    it "restores PostgreSQL context after nested blocks and exceptions" do
+      skip "PostgreSQL required" unless DatabaseHelper.postgres_adapter?
+
+      connection = Post.connection
+      current = -> { JSON.parse(connection.select_value("SELECT current_setting('active_version.context')")) }
+      Post.transaction do
+        connection.execute(%q(SET LOCAL active_version.context = '{"actor":"before"}'))
+        ActiveVersion.with_context(actor: "outer") do
+          expect {
+            ActiveVersion.with_context(action: "inner") do
+              expect(current.call).to eq("actor" => "outer", "action" => "inner")
+              raise "cancel"
+            end
+          }.to raise_error("cancel")
+          expect(current.call).to eq("actor" => "outer")
+        end
+        expect(current.call).to eq("actor" => "before")
+      end
+    end
+
     it "supports transactional context for PostgreSQL" do
       skip "PostgreSQL required" unless ActiveRecord::Base.connection.adapter_name == "PostgreSQL"
 
@@ -168,6 +196,16 @@ RSpec.describe "ActiveVersion Context System", type: :integration do
   end
 
   describe "context in audits" do
+    it "keeps enclosing keys when writing nested audits" do
+      ActiveVersion.context = {request: "test"}
+      ActiveVersion.with_context(actor: "outer") do
+        ActiveVersion.with_context(action: "inner") do
+          audit = Post.create!(title: "nested").audits.last
+          expect(audit.audited_context).to eq("actor" => "outer", "action" => "inner")
+        end
+      end
+    end
+
     it "includes context in audit records" do
       ActiveVersion.context = {ip: "127.0.0.1", user_agent: "Mozilla"}
 

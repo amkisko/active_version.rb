@@ -5,7 +5,7 @@
 - Status: Stable
 - Created: 2026-08-17
 - Updated: 2026-08-18
-- Author: Andrei Makarov
+- Author: Andrei Makarov (@amkisko)
 - Relates: RFC 0003, RFC 0004, RFC 0005, RFC 0006
 
 ## Summary

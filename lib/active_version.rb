@@ -38,6 +38,8 @@ module ActiveVersion
   autoload :Audits
   autoload :Database
   autoload :Sharding
+  autoload :HistorySQL, "active_version/history_sql"
+  autoload :Identity
   autoload :Query
   autoload :Migrators
   autoload :Runtime
@@ -110,18 +112,19 @@ module ActiveVersion
   end
 
   def self.context
-    # Merge persistent context (fiber/thread store) with request-scoped context.
-    # with_context ensure must restore only RequestStore.version_context so
-    # persistent keys are not copied into the request store and cannot shadow
-    # a later with_context!.
     persistent = store_get(:active_version_persistent_context) || {}
-    request_scoped = RequestStore.version_context || {}
-    persistent.merge(request_scoped)
+    scoped = store_get(:active_version_block_context)
+    merged = persistent.merge(RequestStore.version_context || {})
+    scoped ? merged.merge!(scoped) : merged
   end
 
   def self.context=(value)
     raise ConfigurationError, "context must be a hash" unless value.is_a?(Hash)
-    RequestStore.version_context = value
+    if store_get(:active_version_block_context)
+      store_set(:active_version_block_context, value)
+    else
+      RequestStore.version_context = value
+    end
   end
 
   # Transaction-aware context (uses PostgreSQL session variables)
@@ -155,7 +158,7 @@ module ActiveVersion
   def self.with_context!(context)
     raise ArgumentError, "context must be a hash" unless context.is_a?(Hash)
 
-    if store_get(:active_version_in_block)
+    if store_get(:active_version_block_context)
       raise Error, "with_context! cannot be called from within a with_context block"
     end
 
@@ -166,8 +169,6 @@ module ActiveVersion
   # Clear persistent context
   def self.clear_context!
     store_delete(:active_version_persistent_context)
-    store_set(:active_version_context_depth, 0)
-    store_set(:active_version_in_block, false)
     nil
   end
 
@@ -215,43 +216,32 @@ module ActiveVersion
   end
   public_class_method :store_get, :store_set, :store_delete, :clear_scoped_keys!
 
-  def self.enter_context_block!
-    depth = store_get(:active_version_context_depth).to_i + 1
-    store_set(:active_version_context_depth, depth)
-    store_set(:active_version_in_block, depth.positive?)
-  end
-
-  def self.leave_context_block!
-    depth = store_get(:active_version_context_depth).to_i - 1
-    depth = 0 if depth.negative?
-    store_set(:active_version_context_depth, depth)
-    store_set(:active_version_in_block, depth.positive?)
-  end
-
   def self.with_transactional_context(context, &block)
     connection = Runtime.adapter.base_connection
-    old_request_context = RequestStore.version_context
-    old_block_context = store_get(:active_version_block_context)
-    enter_context_block!
+    return with_thread_local_context(context, &block) unless connection.open_transactions.positive?
 
-    # Set PostgreSQL session variable
-    if connection.open_transactions.positive?
-      payload = json_encode(context)
-      encoded_context = connection.quote(payload)
-      connection.execute("SET LOCAL active_version.context = #{encoded_context}")
+    previous = if connection.respond_to?(:select_value)
+      connection.select_value("SELECT current_setting('active_version.context', true)")
+    elsif (outer = store_get(:active_version_block_context))
+      json_encode(outer)
     end
 
-    # Merge into request-scoped store only (not persistent), so ensure restores cleanly
-    RequestStore.version_context = (old_request_context || {}).merge(context)
-    store_set(:active_version_block_context, context)
-
-    yield
-  ensure
-    # Context is automatically cleared on transaction rollback
-    # Restore request-scoped context only (do not copy persistent keys into RequestStore)
-    RequestStore.version_context = old_request_context
-    store_set(:active_version_block_context, old_block_context)
-    leave_context_block!
+    with_thread_local_context(context) do
+      payload = json_encode(store_get(:active_version_block_context))
+      connection.execute("SET LOCAL active_version.context = #{connection.quote(payload)}")
+      begin
+        yield
+      ensure
+        # SET LOCAL outlives the Ruby block. An aborted transaction rejects cleanup SQL.
+        original_error = $!
+        begin
+          value = previous ? connection.quote(previous) : "DEFAULT"
+          connection.execute("SET LOCAL active_version.context = #{value}") if connection.open_transactions.positive?
+        rescue *Runtime.active_record_connection_errors
+          raise unless original_error
+        end
+      end
+    end
   end
 
   def self.transactional_context_supported?
@@ -269,16 +259,12 @@ module ActiveVersion
   end
 
   def self.with_thread_local_context(context, &block)
-    old_request_context = RequestStore.version_context
-    old_block_context = store_get(:active_version_block_context)
-    enter_context_block!
-    RequestStore.version_context = (old_request_context || {}).merge(context)
-    store_set(:active_version_block_context, context)
+    previous = store_get(:active_version_block_context)
+    enclosing = previous || {}
+    store_set(:active_version_block_context, enclosing.merge(context))
     yield
   ensure
-    RequestStore.version_context = old_request_context
-    store_set(:active_version_block_context, old_block_context)
-    leave_context_block!
+    store_set(:active_version_block_context, previous)
   end
 
   # Disable auditing for this fiber/thread only (nested-safe depth counter)

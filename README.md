@@ -11,7 +11,7 @@ Design changes go through `rfcs/` (RFC 0001).
 - Translations: Locale-based versioning with automatic value copying
 - Revisions: Schema-aligned snapshots for workflow management
 - Audits: `:json_column`, `:yaml_column`, or `:mirror_columns` change tracking
-- Database Triggers: Optional PostgreSQL triggers for zero-overhead versioning
+- Database Triggers: Optional PostgreSQL triggers for database writes
 - Sharding: Follows the host app connection; this gem does not route shards
 - SQL Generation: Batch operations via SQL generation
 - Configurable: Flexible column naming and per-model configuration
@@ -91,6 +91,10 @@ post.translate(:title, locale: "fi")  # => "Hei"
 post.translation(locale: "fi")        # => PostTranslation instance
 ```
 
+Pass a single string or symbol for the locale. Use `fallback: false` for an exact match. Otherwise `translate` tries the requested locale, the default locale, another nonblank translation and then the source attribute. Pending removals and reassigned copies are excluded. Use trusted model code for `presence_check` and allowlist readable fields at the application boundary.
+
+Translated scopes join on the configured source keys. Declare the key columns for these scopes. A callable resolver alone cannot define a SQL join. If the default translation fails validation, source creation rolls back.
+
 ### Revisions
 
 ```ruby
@@ -107,11 +111,21 @@ post = Post.create!(title: "v1")
 post.update!(title: "v2")  # Creates revision automatically
 
 post.current_version        # => 1
-post.revision(version: 1)   # => PostRevision instance
+post.revision(version: 1)   # => Read-only Post at version 1
 post.at_version(1)         # => Post instance at version 1
 post.undo!                  # => Revert to previous version
 post.diff_from(version: 1) # => { "changes" => { "title" => {...} } }
 ```
+
+The undo cursor belongs to the current object. It survives `reload` on that object. A fresh lookup starts at the highest stored revision. Editing after undo drops the redo branch. Saving without changes keeps it available. Use `undo!(append: true)` to append the restored state above the existing branch. After a transaction rollback, reload the source before continuing with that object.
+
+Adjacent undo and redo moves retain the original redo branch. Redo raises `ActiveRecord::StaleObjectError` if its target was replaced. An explicit `switch_to!` selects the current stored branch.
+
+On PostgreSQL at `READ COMMITTED`, navigation locks the source before reading the destination. A first undo raises `ActiveRecord::StaleObjectError` if the stored snapshot fields no longer match the values originally loaded. Keep pending input and inspect a fresh instance before trying again. An explicit switch reads the committed version after waiting. Hold an application lock from the initial read through commit if live edits must be serialized. A successful move writes the source.
+
+An automatic edit raises `ActiveRecord::StaleObjectError` if another editor changed the selected snapshot or its redo branch. Keep the pending input and review a fresh instance before deciding whether to reapply it. This check compares stored row keys, versions and modification timestamps. It assumes stable revision keys and a shared transaction. Direct in-place replacements that preserve all three values are invisible. Use source locking for competing live edits. See [RFC 0008](rfcs/0008-revision-branch-edits.md).
+
+Use `has_revisions only: [:title, :status], except: :status` to store and restore only the title. Per-snapshot filters can narrow the configured fields. They do not record a per-row restore policy. Ensure omitted columns allow nulls or have appropriate defaults. A reconstructed source retains its current values for fields outside the model policy. Raw revision rows and existing snapshots remain available to anyone with table access. Audit, translation and trigger policies are separate.
 
 ### Audits
 
@@ -130,12 +144,11 @@ post.update!(title: "World")
 
 post.audits.count                    # => 2
 post.audits.last.audited_changes      # => {"title" => ["Hello", "World"]}
-post.revision(version: 1)            # => Post instance at version 1
+post.audit_revision(version: 1)      # => Post instance at audit version 1
 
 # Generate SQL for batch operations
 sql = post.audit_sql
 PostAudit.batch_insert_sql([post1, post2], force: true)
-PostAudit.batch_insert_sql(force: true) { [post1, post2] }
 PostRevision.batch_insert_sql(version: 1) do |batch|
   post1 = Post.create!(title: "A")
   post2 = Post.create!(title: "B")
@@ -150,14 +163,30 @@ PostAudit.batch_insert(force: true) do |batch|
 end
 ```
 
+When the source exists, `audit.revision` returns a read-only snapshot with its ID and audit version. Replay uses stored column values without running custom setters again. Fields missing from history retain model defaults. Use `audit.audited_changes` and `audit.audited_context` to decode payloads. On Rails 7.2, direct bracket reads of text columns can now return encoded strings.
+
+With `max_audits`, ordinary writes can merge older changes into the oldest retained event. Read retained versions via `active_audits`. Earlier rows remain in the table with empty changes and may still contain metadata. A merged update represents a carried snapshot field as `[nil, value]`. A two-element array already present in a legacy update is interpreted as a change pair. Unreadable payloads can prevent compaction. Check existing data separately against your retention policy.
+
+Compaction rolls back both changes if a write fails or the database skips a row. Silent error handling can leave more active events than the limit. Encrypted or custom encodings can require reading and decoding the entire history of one record on each merge.
+
+### History column types
+
+Declare the storage type on each destination model. Generated Active Record SQL applies the destination's attribute types, including `encrypts`, to the values being inserted. If a revision column needs encryption, configure it on the revision model. Keep source and destination types compatible for restore. Audit changes and context use the audit storage provider before the column type converts the result.
+
+Earlier SQL writes could leave plaintext in history columns configured for encryption. Review retained rows and regenerate stored SQL after upgrading. Treat the SQL and any logs containing it as sensitive. The upgrade does not rewrite existing data. SQL generation does not run destination model validations or callbacks.
+
 ### Batch Semantics and Feature Interaction
 
-- `batch_insert` always executes SQL generated by `batch_insert_sql`.
+- `batch_insert` builds and executes the batch. `batch_insert_sql` returns the SQL for you to execute.
 - By default, clean records are skipped. Use `force: true` or `allow_saved: true` to include them.
-- Block mode supports:
-  - returning records array
-  - collector style (`|batch| batch << record`)
-  - callback-capture mode for side-effect blocks (no explicit returned records)
+- Explicit audit records in the same batch share a timestamp. Order events for a given owner by version.
+- Pass records as an array or add them to the collector with `|batch| batch << record`. Both builders ignore the block's return value.
+- Use a block without parameters to capture writes from callbacks. The block runs once even if it produces no audits. Changes to source records happen immediately.
+- Inside an executing audit capture, nested `batch_insert` calls for the same audit class queue events in source order and return `0`. The outer call assigns versions and controls `combine`. Each capture uses its own context. Rolled-back events are discarded. Keep detached SQL generation separate.
+- Generated audit SQL records filtered snapshots for create and destroy, and old/new pairs for updates. A destroy snapshot can contain unchanged allowed fields. Review `only`, `except` and `redacted` when upgrading.
+- Pass records belonging to the same audit class. Audit `batch_insert` runs the block and inserts in one transaction. If an exception escapes, source writes on that connection roll back with the audits.
+- Revision `batch_insert` runs the block and inserts together on its connection. It discards rolled-back captures and queues nested callback captures for the same destination. Navigate with `undo!`, `redo!` or `switch_to!` outside revision capture, since the queued snapshots are not yet readable. Navigation during capture raises `ActiveVersion::ConfigurationError`.
+- Use one revision destination per batch. Explicit records default to version 1. Captured snapshots use the stored maximum and pending changes for each identity. Serialize competing revision batches at the caller. Mixed field sets can generate multiple upsert statements. Prefer `batch_insert` to execute all statements on SQLite.
 - In batch mode, merge-style features are intentionally not applied:
   - audit compaction (`max_audits` / combine flow) is not executed
   - revision debounce merge window is not executed
@@ -165,6 +194,33 @@ end
   - identity resolution and foreign key mapping
   - destination schema configuration
   - context merging (`options[:context]` for audit batch helpers)
+
+### Concurrent audit writers
+
+Keep a unique index on the audit type, all identity columns and the version. For example, use `[:auditable_type, :auditable_id, :version]` for the default mapping.
+
+On PostgreSQL at `READ COMMITTED`, use `PostAudit.batch_insert` for immediate writes. It locks persisted source rows before reading versions. Ordinary update and destroy callbacks take the same lock. A captured block holds its source writes through the audit insert. Acquire rows in the same order in every block and keep transactions short. Locks last until the outer transaction ends. A missing persisted source raises `ActiveRecord::RecordNotFound` if the executor cannot lock it.
+
+For Active Record callbacks at this isolation level, an update reads the stored fields under the source lock. If two editors load A, the first saves B and the second saves C, the second audit records B to C and its revision holds B. An assignment already committed by a peer produces no changed pair. Destroy audits use stored values. The object can still have stale fields after saving. Reload before relying on them. To reject conflicting edits, use optimistic locking or lock before reading.
+
+With `partial_updates = false`, Rails can write a loaded value over a peer's change even if the editor never touched that field. History callbacks compare the writable fields with the stored row. A timestamp-only save preserves redo. An automatic snapshot can read omitted columns after a partial select. Include the source key and every field needed by your identity resolver.
+
+If a conditional revision callback accepts a write, it may need a second source read. The condition runs at its normal callback point. Under PostgreSQL `REPEATABLE READ` or `SERIALIZABLE`, a conflicting source write can raise `ActiveRecord::SerializationFailure`. Handle that conflict outside the transaction. ActiveVersion does not replay the block.
+
+Active Record query cancellations, statement and lock timeouts, deadlocks and serialization failures propagate through the audit and revision error handlers even with `:log` or `:silent`. Handle these exceptions outside the transaction. ActiveVersion filters statement errors in its failure notifications. Application and database logs need their own filtering.
+
+Use stable, unique keys. A pending change to a persisted primary key raises `ActiveRecord::StaleObjectError` on save or destroy. Automatic history writes, explicit batch execution and revision snapshots also check named identity columns against the stored source. On a mismatch, discard the stale object and review the current owner before writing. Keep callable and computed resolvers stable yourself. A check against the current row cannot detect historical key reuse.
+
+Generated SQL contains fixed versions. For `audit_sql` or `batch_insert_sql`, lock before generating and execute before releasing the lock. Start with a clean record because `with_lock` reloads it.
+
+```ruby
+post.with_lock do
+  sql = PostAudit.batch_insert_sql([post], force: true)
+  PostAudit.connection.execute(sql) unless sql.empty?
+end
+```
+
+All competing writers must coordinate on the same row. Use one connection for the source and audits. Direct inserts, shared identities across source rows, missing primary keys, deleted or unsaved records, other adapters and stronger isolation levels need application-level coordination. Discard stale SQL after a conflict. The executor never retries your block.
 
 ## Configuration
 
@@ -267,6 +323,10 @@ This phased approach avoids runtime mismatches and preserves audit/revision/tran
 
 ### Per-Model Configuration
 
+Use stable, unique source columns for audit identities. Audit notifications and `audit.revision` can resolve a named column or an ordered list of columns. A callable resolver has no general inverse. In that case the event carries `auditable: nil` and `audit.revision` returns `nil`. Notifications run inside the write. A listener exception can roll back the transaction, and any external effect already performed by the listener remains.
+
+For composite identities, return one value per configured column, in order, or a hash keyed by destination column names. A missing key raises `ActiveVersion::ConfigurationError` during resolution. An incomplete `auditable_finder` lookup returns an empty relation. Apply application access checks before querying history.
+
 ```ruby
 class Post < ApplicationRecord
   has_audits(
@@ -274,7 +334,7 @@ class Post < ApplicationRecord
     identity_resolver: :external_id, # optional: use custom identity value for auditable_id
     only: [:title, :body],        # Only track these fields
     except: [:internal_notes],    # Don't track these
-    max_audits: 100,               # Limit storage
+    max_audits: 100,               # Limit active events on ordinary writes
     associated_with: :company,     # Track associated model
     if: :should_audit?,            # Conditional auditing
     comment_required: true         # Require comments
@@ -307,7 +367,9 @@ rails g active_version:triggers Post --type=audit
 rails g active_version:triggers Post --type=revision
 ```
 
-PostgreSQL audit triggers capture complete rows on create and destroy, and changed-field old/new pairs on update. Disable the matching Ruby callbacks with `has_audits auto: false` or `has_revisions auto: false` before installing triggers so each change has one history writer. They do not apply Ruby-side `only`, `except`, or `redacted` filters from `has_audits`. Use triggers only when you want complete row snapshots at the database layer, or generate custom trigger SQL that matches your column policy.
+Generated migrations for `Post` use `post_audits` and `post_revisions`. The revision trigger records the old row after a successful update. It skips rows with identical PostgreSQL text representations. Review existing migrations and replace previously installed triggers and functions in a new migration to adopt these changes. Updating the gem leaves installed SQL unchanged.
+
+New PostgreSQL audit triggers convert each side of an update to JSONB once and skip equal JSONB rows. SQL null and JSON null have the same audit representation. PostgreSQL audit triggers capture complete rows on create and destroy, and changed-field old/new pairs on update. Disable the matching Ruby callbacks with `has_audits auto: false` or `has_revisions auto: false` before installing triggers so each change has one history writer. They do not apply Ruby-side `only`, `except`, or `redacted` filters from `has_audits`. Use triggers only when you want complete row snapshots at the database layer, or generate custom trigger SQL that matches your column policy.
 
 ### Infrastructure Ownership
 
@@ -387,6 +449,8 @@ ActiveVersion::Query.revisions(post, version: 2)
 ```
 
 ### Context Tracking
+
+Nested `with_context` blocks inherit the enclosing block's keys. Inner values take precedence. Audit callbacks keep persistent context and omit request defaults inside explicit blocks. In an open PostgreSQL transaction, the default adapter restores the previous database setting when the block exits. Use `transactional: false` to skip database context changes.
 
 ```ruby
 # Set global context
@@ -511,7 +575,7 @@ Environment knobs:
 
 Bug reports and pull requests are welcome on GitHub at https://github.com/amkisko/active_version.rb.
 
-Development dependencies include [polyrun](https://rubygems.org/gems/polyrun) (declared in `active_version.gemspec`) for **parallel RSpec** (`./bin/polyrun`), coverage, and CI report formats—see [spec/README.md](spec/README.md).
+[Polyrun](https://rubygems.org/gems/polyrun) runs parallel RSpec, collects coverage and generates CI reports. Run `make test-history` to check [audit properties, revision invariants and mutation detection](spec/README.md#history-properties-and-mutations) on in-memory SQLite. Development with Polyrun requires Ruby 3.4 or newer.
 
 ## Links
 

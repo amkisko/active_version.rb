@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module ActiveVersion
   module Audits
     module HasAudits
@@ -8,46 +10,10 @@ module ActiveVersion
         private
 
         def write_audit(attrs)
-          # Capture comment and context before clearing them
-          # Use provided context from attrs if available (captured in before_update), otherwise use current
-          # Check if context was explicitly passed before deleting
-          context_was_provided = attrs.key?(:context)
-          provided_context = attrs.delete(:context)
-          provided_comment = attrs.delete(:comment)
-          captured_comment = provided_comment || audit_comment
-
-          # Merge instance context with global context (instance context takes precedence)
-          # Convert keys to strings for consistency
-          block_context = ActiveVersion.store_get(:active_version_block_context)
-          global_context = if block_context.is_a?(Hash)
-            persistent_context = (ActiveVersion.store_get(:active_version_persistent_context) || {}).stringify_keys
-            persistent_context.merge(block_context.stringify_keys)
-          else
-            (ActiveVersion.context || {}).stringify_keys
-          end
-          # Use provided context if available, otherwise use current audit_context
-          # Handle both Hash and other types
-          # If context was explicitly provided (even if nil), use it; otherwise fall back to audit_context
-          raw_instance_context = if context_was_provided
-            provided_context # Could be nil, hash, or other
-          else
-            audit_context # Fall back to instance variable
-          end
-          # Normalize instance context to a hash with string keys
-          instance_context = if raw_instance_context.nil?
-            {}
-          elsif raw_instance_context.is_a?(Hash)
-            raw_instance_context.stringify_keys
-          else
-            {}
-          end
-          # Merge: global context first, then instance context (instance takes precedence).
-          # `dup.merge({})` allocates twice; shallow `dup` alone matches semantics when instance is empty.
-          captured_context = if instance_context.empty?
-            global_context.dup
-          else
-            global_context.dup.merge!(instance_context)
-          end
+          captured_comment = attrs.delete(:comment) || audit_comment
+          instance_context = attrs.delete(:context) { audit_context }
+          captured_context = ActiveVersion::Audits.context
+          captured_context.merge!(instance_context.stringify_keys) if instance_context.is_a?(Hash)
 
           self.audit_comment = nil
           self.audit_context = nil
@@ -55,14 +21,7 @@ module ActiveVersion
           if auditing_enabled
             attrs[:associated] = send(audit_associated_with) unless audit_associated_with.nil?
 
-            # Use captured values if not explicitly provided
-            attrs[:comment] ||= captured_comment
-            # Always set audited_context if it has any values or if context was explicitly provided
-            # This ensures instance context is merged with global context even if global context is empty
-            # Set it if we have any context (global or instance) or if context was explicitly provided
-            if captured_context.present? || context_was_provided || global_context.present?
-              attrs[:audited_context] = captured_context
-            end
+            attrs[:comment] = captured_comment
 
             run_callbacks(:audit) do
               # Build insert attributes
@@ -70,8 +29,7 @@ module ActiveVersion
               context_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :context)
               auditable_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :auditable)
               version_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :version)
-              batch_state = ActiveVersion.store_get(:active_version_audit_batch_state)
-              batch_capture_active = batch_state.is_a?(Hash) && batch_state[:target_audit_class] == audit_class
+              capture = ActiveVersion.store_get(:active_version_audit_batch_state)&.[](audit_class)
 
               insert_attrs = {}
 
@@ -81,85 +39,44 @@ module ActiveVersion
               # Map audited_changes
               changes_column_exists = audit_class.column_names.include?(changes_column.to_s)
               if changes_column_exists
-                insert_attrs[changes_column] = attrs[:audited_changes] || attrs[changes_column]
+                insert_attrs[capture ? changes_column : :audited_changes] = attrs[:audited_changes] || attrs[changes_column]
               end
 
               # For structured table storage, mirror audited fields into dedicated columns.
-              if audited_options[:storage].to_sym == :mirror_columns
+              if current_audited_options[:storage].to_sym == :mirror_columns
                 # Prefer callback-provided payload so update events use explicit old/new
                 # pairs (we persist the "new" side for table columns).
                 structured_payload = attrs[:audited_changes] || attrs[changes_column]
                 # Fallback for create/destroy or custom flows that do not pass payload.
                 structured_payload ||= audited_attributes
-                map_structured_audit_columns(insert_attrs, structured_payload)
+                map_structured_audit_columns(insert_attrs, structured_payload, update: attrs[:action] == "update")
                 copy_shared_source_columns(insert_attrs)
               end
 
               # Map comment
-              comment_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :comment)
-              insert_attrs[comment_column] = attrs[:comment] if attrs[:comment].present?
+              if attrs[:comment].present?
+                comment_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :comment)
+                insert_attrs[comment_column] = attrs[:comment]
+              end
 
-              # Map audited_context
-              if attrs[:audited_context].present? || attrs[context_column].present?
-                insert_attrs[context_column] = attrs[:audited_context] || attrs[context_column]
-              end
-              if batch_capture_active
-                batch_context = batch_state.dig(:options, :context)
-                if batch_context.is_a?(Hash)
-                  merged_context = insert_attrs[context_column]
-                  batch_keys = if batch_context.keys.all? { |k| k.is_a?(String) }
-                    batch_context
-                  else
-                    batch_context.stringify_keys
-                  end
-                  if merged_context.is_a?(Hash)
-                    merged_context.merge!(batch_keys)
-                  else
-                    insert_attrs[context_column] = batch_keys
-                  end
-                end
-              end
+              captured_context.merge!(capture.context) if capture
+              insert_attrs[capture ? context_column : :audited_context] = captured_context if captured_context.any?
 
               # Set polymorphic association
               # In before_update, the record should already have an ID
               # But ensure we have a valid ID before creating the audit
               identity_map = active_version_audit_identity_map
-              return nil if identity_map.values.any?(&:nil?) # Skip until identity is fully available
+              return nil if identity_map.value?(nil) # Skip until identity is fully available
 
               insert_attrs.merge!(identity_map)
               # Use class_name from options if provided (for dynamically created classes)
               # Otherwise use the actual class name
-              auditable_type = audited_options[:class_name] || self.class.polymorphic_name
+              auditable_type = active_version_auditable_type
               if auditable_type.nil?
                 raise ConfigurationError, "Cannot determine class name for dynamically created class. Please specify class_name option in has_audits (e.g., has_audits as: PostAudit, class_name: 'Post')"
               end
-              insert_attrs["#{auditable_column}_type"] = auditable_type
-
-              # Calculate version number
-              if batch_capture_active
-                normalized_identity = identity_map.transform_keys(&:to_s).sort.to_h
-                tracker_key = [auditable_type, normalized_identity]
-                tracker = batch_state[:version_tracker] || {}
-                current_version = tracker[tracker_key]
-
-                unless current_version
-                  max_version = audit_class.where({"#{auditable_column}_type" => auditable_type}.merge(identity_map))
-                    .maximum(version_column) || 0
-                  current_version = max_version
-                end
-
-                current_version += 1
-                tracker[tracker_key] = current_version
-                batch_state[:version_tracker] = tracker
-                insert_attrs[version_column] = current_version
-              elsif attrs[:action] == "create"
-                insert_attrs[version_column] = 1
-              else
-                # Get max version for this auditable
-                max_version = audit_class.where({"#{auditable_column}_type" => auditable_type}.merge(identity_map))
-                  .maximum(version_column) || 0
-                insert_attrs[version_column] = max_version + 1
-              end
+              auditable_type_column = "#{auditable_column}_type"
+              insert_attrs[auditable_type_column] = auditable_type
 
               # Set user from RequestStore or config
               user_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :user)
@@ -180,24 +97,35 @@ module ActiveVersion
 
               # Set request_uuid from RequestStore or generate
               uuid_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :request_uuid)
-              if uuid_column && audit_class.column_names.include?(uuid_column.to_s) && !insert_attrs.key?(uuid_column)
+              if uuid_column && audit_class.column_names.include?(uuid_column.name) && !insert_attrs.key?(uuid_column)
                 insert_attrs[uuid_column] = ActiveVersion::RequestStore.request_uuid if defined?(ActiveVersion::RequestStore)
                 insert_attrs[uuid_column] ||= SecureRandom.uuid if insert_attrs[uuid_column].blank?
               end
 
               # Set remote_address from RequestStore
               address_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :remote_address)
-              if address_column && audit_class.column_names.include?(address_column.to_s) && !insert_attrs.key?(address_column)
+              if address_column && audit_class.column_names.include?(address_column.name) && !insert_attrs.key?(address_column)
                 insert_attrs[address_column] = ActiveVersion::RequestStore.remote_address if defined?(ActiveVersion::RequestStore)
               end
 
               insert_attrs[:created_at] ||= Time.current
-              insert_attrs[:updated_at] ||= Time.current
+              insert_attrs[:updated_at] ||= insert_attrs[:created_at]
 
-              if batch_capture_active
-                batch_state[:values] << insert_attrs
-                ActiveVersion.store_set(:active_version_audit_batch_state, batch_state)
+              if capture
+                group = [auditable_type_column, auditable_type, version_column]
+                capture.append(self.class.current_transaction, group, identity_map, insert_attrs)
                 return nil
+              end
+
+              if attrs[:action] == "create"
+                insert_attrs[version_column] = 1
+              else
+                ActiveVersion::Identity.lock_sources([self]) unless @active_version_history_before
+                max_version = audit_class.uncached do
+                  audit_class.where({auditable_type_column => auditable_type}.merge!(identity_map))
+                    .maximum(version_column)
+                end
+                insert_attrs[version_column] = max_version.to_i + 1
               end
 
               create_audit_record_with_version_retry!(
@@ -229,7 +157,7 @@ module ActiveVersion
               return nil
             end
 
-            auditable_type_for_query = audited_options[:class_name] || self.class.polymorphic_name
+            auditable_type_for_query = active_version_auditable_type
             if auditable_type_for_query.nil?
               raise ConfigurationError, "Cannot determine class name for dynamically created class. Please specify class_name option in has_audits"
             end
@@ -245,6 +173,7 @@ module ActiveVersion
 
         def handle_audit_errors(error, action)
           ActiveVersion::Instrumentation.instrument_audit_write_failed(self, error: error, action: action)
+          propagate_history_interruption!(error)
           behavior = audited_options[:error_behavior] || ActiveVersion.config.audit_error_behavior || :exception
 
           case behavior
@@ -258,20 +187,17 @@ module ActiveVersion
         end
 
         def log_audit_errors(error, action)
-          ActiveVersion.logger.warn(
-            "Unable to create audit for #{action} of #{self.class.name}" \
-            "##{id}: #{error.message}"
-          )
+          ActiveVersion.logger&.warn("Unable to create audit for #{action} of #{self.class.name} (#{error.class})")
         end
 
-        def map_structured_audit_columns(insert_attrs, payload)
+        def map_structured_audit_columns(insert_attrs, payload, update:)
           return unless payload.is_a?(Hash)
 
           payload.each do |attr, value|
             column_name = attr.to_s
             next unless audit_class.column_names.include?(column_name)
 
-            insert_attrs[column_name] = value.is_a?(Array) ? value.last : value
+            insert_attrs[column_name] = (update && value.is_a?(Array)) ? value.last : value
           end
         end
 
@@ -288,11 +214,15 @@ module ActiveVersion
           ]
           redacted = Array(audited_options[:redacted]).map(&:to_s)
           encrypted = respond_to?(:encrypted_attributes) ? Array(encrypted_attributes).map(&:to_s) : []
-          shared_columns -= (excluded + redacted + encrypted)
+          shared_columns -= (excluded + non_audited_columns + redacted + encrypted)
 
           shared_columns.each do |column_name|
             next if insert_attrs.key?(column_name)
-            insert_attrs[column_name] = self[column_name] if has_attribute?(column_name)
+            if @active_version_history_before&.key?(column_name)
+              insert_attrs[column_name] = @active_version_history_before[column_name]
+            elsif has_attribute?(column_name)
+              insert_attrs[column_name] = self[column_name]
+            end
           end
         end
       end

@@ -1,10 +1,21 @@
-require "json"
+# frozen_string_literal: true
 
 module ActiveVersion
   module Audits
     # SQL builder for batch audit operations
     module SQLBuilder
       extend ActiveSupport::Concern
+
+      Capture = Struct.new(:transaction, :events, :context, :executing) do
+        def append(current, group, identity, values)
+          # The caller can still edit nested values before the outer batch flushes.
+          event = [group, identity.deep_dup, values.deep_dup]
+          events << event
+          # A savepoint may roll back after a nested batch has returned.
+          current.after_rollback { event.clear } unless current.equal?(transaction)
+        end
+      end
+      private_constant :Capture
 
       module ClassMethods
         BatchCollector = Struct.new(:records) do
@@ -34,62 +45,54 @@ module ActiveVersion
         # @option options [Hash] :context Additional context to merge with each audit
         # @return [String] SQL statement(s) for batch insert
         def batch_insert_sql(records = nil, options = {}, &block)
-          records, options = normalize_batch_arguments(records, options)
-          captured_values = []
-
-          if block_given? && block.arity == 0 && Array(records).flatten.compact.empty?
-            captured_values = capture_audit_values(options) { yield }
-          end
-
-          if captured_values.any?
-            if options[:combine] != false
-              return build_combined_insert_sql(self, captured_values)
-            end
-
-            return captured_values.map { |values| build_single_insert_sql(self, values) }.join(";\n")
-          end
-
-          records = resolve_batch_records(records, &block)
-          return "" if records.empty?
-
-          # Get audit class from first record
-          first_record = records.first
-          return "" unless first_record
-
-          audit_class = first_record.class.audit_class
-          return "" unless audit_class
-
-          version_tracker = {}
-
-          # Build values for each record
-          values_list = records.map do |record|
-            build_batch_audit_values(record, audit_class, options, version_tracker)
-          end.compact
-
-          return "" if values_list.empty?
-
-          # Combine into single INSERT with multiple VALUES
-          if options[:combine] != false
-            build_combined_insert_sql(audit_class, values_list)
-          else
-            # Return separate INSERT statements
-            values_list.map do |values|
-              build_single_insert_sql(audit_class, values)
-            end.join(";\n")
-          end
+          batch_statements(records, options, execute: false, &block).join(";\n")
         end
 
-        # Execute batch insert SQL for audits.
-        # Supports the same arguments and block semantics as batch_insert_sql.
-        # @return [Integer] 0 when nothing to insert, otherwise adapter execute result
         def batch_insert(records = nil, options = {}, &block)
-          sql = batch_insert_sql(records, options, &block)
-          return 0 if sql.empty?
+          transaction(requires_new: true) do
+            statements = batch_statements(records, options, execute: true, &block)
+            next 0 if statements.empty?
 
-          connection.execute(sql)
+            if statements.size > 1 && connection.adapter_name == "PostgreSQL"
+              connection.execute(statements.join(";\n"))
+            else
+              statements.reduce(nil) { |_, sql| connection.execute(sql) }
+            end
+          end
         end
 
         private
+
+        def batch_statements(records, options, execute:, &block)
+          records, options = normalize_batch_arguments(records, options)
+          captures = ActiveVersion.store_get(:active_version_audit_batch_state) || {}
+          parent = captures[self]
+          parent = nil unless execute && parent&.executing
+          groups = {}
+          if block&.arity == 0 && Array(records).flatten.compact.empty?
+            rows = capture_audit_values(options, groups, captures, parent, execute, &block)
+          else
+            records = resolve_batch_records(records, &block)
+            options = options.merge(context: options[:context].stringify_keys) if options[:context]
+            timestamp = Time.current
+            sources = []
+            rows = records.filter_map do |record|
+              destination = record.class.audit_class
+              next unless destination
+              raise ConfigurationError, "All records must use the batch audit class" unless destination == self
+
+              values = build_batch_audit_values(record, options, groups, parent, timestamp)
+              sources << record if execute && values
+              values
+            end
+            ActiveVersion::Identity.lock_sources(sources) if sources.any?
+          end
+          return [] if parent || rows.empty?
+
+          uncached { assign_batch_versions(groups) }
+          batches = (options[:combine] == false) ? rows.zip : [rows]
+          batches.map { |batch| HistorySQL.insert_audits(self, batch) }
+        end
 
         def normalize_batch_arguments(records, options)
           if records.is_a?(Hash) && options.empty?
@@ -112,22 +115,25 @@ module ActiveVersion
           Array(collected).flatten.compact
         end
 
-        def capture_audit_values(options = {})
-          previous_state = ActiveVersion.store_get(:active_version_audit_batch_state)
-          state = {
-            target_audit_class: self,
-            options: options,
-            values: [],
-            version_tracker: {}
-          }
-          ActiveVersion.store_set(:active_version_audit_batch_state, state)
+        def capture_audit_values(options, groups, captures, parent, execute)
+          context = options[:context].is_a?(Hash) ? options[:context].stringify_keys : {}
+          capture = Capture.new(parent&.transaction || current_transaction, parent&.events || [], context, execute)
+          ActiveVersion.store_set(:active_version_audit_batch_state, captures.merge(self => capture))
           yield
-          state[:values]
+          return if parent
+
+          capture.events.filter_map do |group, identity, values|
+            next unless values
+
+            identities = groups[group] ||= {}
+            (identities[identity] ||= []) << values
+            values
+          end
         ensure
-          ActiveVersion.store_set(:active_version_audit_batch_state, previous_state)
+          ActiveVersion.store_set(:active_version_audit_batch_state, captures.presence)
         end
 
-        def build_batch_audit_values(record, audit_class, options, version_tracker)
+        def build_batch_audit_values(record, options, version_groups, parent, timestamp)
           # Allow building values even if record hasn't changed (for testing/documentation)
           return nil unless record.changed? || options[:force] || options[:allow_saved]
 
@@ -140,26 +146,27 @@ module ActiveVersion
             "update"
           end
 
-          # Get audited changes
-          changes = record.send(:audited_changes) if record.respond_to?(:audited_changes, true)
-          changes ||= record.changes
-
-          # Build base attributes
-          attrs = {
-            action: action,
-            audited_changes: changes
-          }
-          attrs[:comment] = record.audit_comment if record.respond_to?(:audit_comment)
+          attrs = {action: action}
+          changes_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :changes)
+          changes_column = changes_column.name if changes_column.is_a?(Symbol)
+          if column_names.include?(changes_column)
+            payload = (action == "update") ? :audited_changes : :audited_attributes
+            attrs[changes_column] = record.send(payload)
+          else
+            attrs.merge!(record.send(:audited_attributes).slice(*column_names))
+          end
+          attrs[:comment] = record.audit_comment if record.respond_to?(:audit_comment) && record.audit_comment.present?
 
           # Merge context
-          global_context = ActiveVersion.context || {}
+          context = ActiveVersion::Audits.context
           instance_context = record.audit_context if record.respond_to?(:audit_context)
-          context = global_context.merge(instance_context || {})
-          context.merge!(options[:context] || {})
-          attrs[:audited_context] = context if context.any?
+          context.merge!(instance_context.stringify_keys) if instance_context.is_a?(Hash)
+          context.merge!(options[:context]) if options[:context]
+          attrs[audit_column_for(:context)] = context if context.any?
 
           # Set polymorphic association
           auditable_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :auditable)
+          type_column = "#{auditable_column}_type"
           identity_map = if record.respond_to?(:active_version_audit_identity_map)
             record.active_version_audit_identity_map
           elsif record.respond_to?(:active_version_auditable_id_value)
@@ -167,20 +174,13 @@ module ActiveVersion
           else
             {"#{auditable_column}_id" => record.id}
           end
-          return nil if identity_map.values.any?(&:nil?)
+          return nil if identity_map.value?(nil)
           attrs.merge!(identity_map)
-          attrs["#{auditable_column}_type"] = record.class.polymorphic_name
-
-          # Set version
-          version_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :version)
-          attrs[version_column] = next_batch_version(
-            audit_class,
-            version_column,
-            "#{auditable_column}_type",
-            identity_map,
-            attrs["#{auditable_column}_type"],
-            version_tracker
-          )
+          attrs[type_column] = if record.respond_to?(:active_version_auditable_type)
+            record.active_version_auditable_type
+          else
+            record.class.polymorphic_name
+          end
 
           # Set user if available
           user_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :user)
@@ -189,74 +189,48 @@ module ActiveVersion
             if user.respond_to?(:id)
               attrs[user_column] = user.id
               if user_column.to_s.end_with?("_id") && user.respond_to?(:class)
-                type_column = user_column.to_s.gsub("_id", "_type")
-                attrs[type_column] = user.class.name
+                attrs[user_column.to_s.delete_suffix("_id") + "_type"] = user.class.name
               end
             end
             # If user doesn't have id method, skip setting user column
           end
 
           # Set timestamps
-          attrs[:created_at] = Time.current
-          attrs[:updated_at] = Time.current
+          attrs[:created_at] = attrs[:updated_at] = timestamp
+
+          version_column = ActiveVersion.column_mapper.column_for(record.class, :audits, :version)
+          group = [type_column, attrs[type_column], version_column]
+          if parent
+            parent.append(current_transaction, group, identity_map, attrs)
+          else
+            identities = version_groups[group] ||= {}
+            (identities[identity_map] ||= []) << attrs
+          end
 
           attrs
         end
 
-        def next_batch_version(audit_class, version_column, type_column, identity_map, auditable_type, version_tracker)
-          normalized_identity_map = identity_map.transform_keys(&:to_s).sort.to_h
-          cache_key = [auditable_type, normalized_identity_map]
-          previous_version = version_tracker[cache_key]
-          if previous_version
-            version_tracker[cache_key] = previous_version + 1
-            return version_tracker[cache_key]
-          end
+        def assign_batch_versions(groups)
+          groups.each do |(type_column, type, version_column), identities|
+            scope = where(type_column => type)
+            column = identities.keys.first.keys.first
+            # Only group integer keys, where Ruby equality matches database equality.
+            grouped = type_for_attribute(column).type == :integer &&
+              identities.all? { |key, _| key.size == 1 && key[column].is_a?(Integer) }
 
-          max_version = audit_class
-            .where(normalized_identity_map.merge(type_column => auditable_type))
-            .maximum(version_column)
-            .to_i
-
-          version_tracker[cache_key] = max_version + 1
-        end
-
-        def build_combined_insert_sql(audit_class, values_list)
-          return "" if values_list.empty?
-
-          # Get all columns from all values
-          all_columns = values_list.flat_map(&:keys).uniq
-          connection = audit_class.connection
-          table_name = connection.quote_table_name(audit_class.table_name)
-          column_list = all_columns.map { |col| connection.quote_column_name(col) }.join(", ")
-
-          values_sql = values_list.map do |values|
-            row_values = all_columns.map { |col| connection.quote(prepare_sql_value(values[col])) }.join(", ")
-            "(#{row_values})"
-          end.join(", ")
-
-          "INSERT INTO #{table_name} (#{column_list}) VALUES #{values_sql}"
-        end
-
-        def build_single_insert_sql(audit_class, values)
-          stmt = Arel::InsertManager.new
-          table = Arel::Table.new(audit_class.table_name)
-          stmt.into(table)
-
-          values.keys.each { |key| stmt.columns << table[key] }
-          stmt.values = stmt.create_values(values.values.map { |v| prepare_sql_value(v) })
-          stmt.to_sql
-        end
-
-        def prepare_sql_value(value)
-          case value
-          when Hash, Array
-            ActiveVersion.json_encode(value)
-          when Time, DateTime
-            value.utc
-          when Date
-            value.to_time.utc
-          else
-            value
+            identities.each_slice(VERSION_PAGE_SIZE) do |slice|
+              if grouped
+                ids = slice.map { |key, _| key[column] }
+                maxima = scope.where(column => ids).group(column).maximum(version_column)
+              end
+              slice.each do |key, rows|
+                version = (grouped ? maxima[key[column]] : scope.where(key).maximum(version_column)).to_i
+                rows.each do |row|
+                  version += 1
+                  row[version_column] = version
+                end
+              end
+            end
           end
         end
       end

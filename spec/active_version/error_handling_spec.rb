@@ -11,11 +11,56 @@ RSpec.describe "ActiveVersion Error Handling", type: :integration do
     DatabaseHelper.teardown
   end
 
+  around do |example|
+    config = ActiveVersion.config
+    audit = config.audit_error_behavior
+    revision = config.revision_error_behavior
+    example.run
+  ensure
+    config.audit_error_behavior = audit
+    config.revision_error_behavior = revision
+  end
+
   before do
     Post.destroy_all
     PostAudit.destroy_all
     ActiveVersion.config.audit_error_behavior = :log
     ActiveVersion.config.revision_error_behavior = :exception
+  end
+
+  it "honors a disabled logger for ordinary audit and revision failures" do
+    allow(ActiveVersion).to receive(:logger).and_return(nil)
+    ActiveVersion.config.revision_error_behavior = :log
+    post = Post.create!(title: "initial")
+    allow(PostAudit).to receive(:create!).and_raise(StandardError, "audit failure")
+    allow(post.revisions).to receive(:create!).and_raise(StandardError, "revision failure")
+    expect(post.update!(title: "saved")).to be(true)
+    expect(post.reload.title).to eq("saved")
+  end
+
+  it "keeps statement details out of audit warnings and failure notifications" do
+    post = Post.create!(title: "A")
+    log = StringIO.new
+    allow(ActiveVersion).to receive(:logger).and_return(Logger.new(log))
+    allow(PostAudit).to receive(:create!).and_raise(ActiveRecord::StatementInvalid, "row contains private-body")
+    errors = []
+    listener = ->(*args) { errors << args.last[:error] }
+    ActiveSupport::Notifications.subscribed(listener, "audit_write_failed.active_version") { post.update!(title: "B") }
+    expect(errors.pluck(:class)).to eq(["ActiveRecord::StatementInvalid"])
+    expect([log.string, errors.first[:message]].join).not_to include("private-body")
+  end
+
+  [PostAudit, PostRevision].each do |destination|
+    it "propagates a transaction rollback during #{destination} insertion even in silent mode" do
+      post = Post.create!(title: "initial")
+      ActiveVersion.config.audit_error_behavior = ActiveVersion.config.revision_error_behavior = :silent
+      target = (destination == PostAudit) ? PostAudit : post.revisions
+      allow(target).to receive(:create!).and_raise(ActiveRecord::SerializationFailure, "conflict")
+      expect { post.update!(title: "aborted") }.to raise_error(ActiveRecord::SerializationFailure)
+      expect(post.reload.title).to eq("initial")
+      expect(post.audits.count).to eq(1)
+      expect(post.revisions.count).to eq(0)
+    end
   end
 
   describe "configurable error behavior" do

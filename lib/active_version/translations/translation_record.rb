@@ -6,6 +6,8 @@ module ActiveVersion
       extend ActiveSupport::Concern
 
       included do
+        extend ActiveVersion::Identity::SlotValidation
+
         class_attribute :active_version_translation_schema, instance_writer: false, default: {}
 
         # Mark this as a translation record
@@ -98,7 +100,7 @@ module ActiveVersion
           # Validations
           begin
             locale_column = locale_column_name
-            validates locale_column, presence: true, uniqueness: {scope: Array(source_foreign_key)}
+            validate_history_slot(locale_column)
           rescue NameError, *ActiveVersion::Runtime.active_record_connection_errors
             # Source class not yet defined, will be set up later
           end
@@ -123,7 +125,7 @@ module ActiveVersion
 
         # Scopes
         scope :for_locale, ->(locale) {
-          return none unless source_name
+          next none unless source_name && Translations.valid_locale?(locale)
           locale_column = locale_column_name
           where(locale_column => locale)
         }
@@ -206,23 +208,10 @@ module ActiveVersion
 
       # Check if attribute is present for locale
       def attr_present_for_locale?(locale, attr_name, presence_check = nil)
-        return false unless self.class.source_name
+        return false unless has_attribute?(attr_name)
+        return false unless self[self.class.locale_column_name].to_s == locale.to_s
 
-        begin
-          locale_column = self.class.locale_column_name
-          return false unless send(locale_column).to_s == locale.to_s
-
-          if presence_check
-            send(presence_check, attr_name)
-          else
-            send(attr_name).present?
-          end
-        rescue NameError
-          # Source class not yet defined, check locale directly
-          return false unless respond_to?(:locale)
-          return false unless self.locale.to_s == locale.to_s
-          send(attr_name).present?
-        end
+        presence_check ? public_send(presence_check, attr_name) : self[attr_name].present?
       end
 
       # Get source version (for versioning of versions)

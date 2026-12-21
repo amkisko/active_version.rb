@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module ActiveVersion
   module Audits
     module HasAudits
@@ -15,7 +17,7 @@ module ActiveVersion
         def audit_update
           # Use audited_changes method (like audited gem) - this runs in before_update
           # This matches the audited gem pattern - capture changes BEFORE they're saved
-          changes = audited_changes(exclude_readonly_attrs: true)
+          changes = audited_changes(exclude_readonly_attrs: true, lock_source: true)
 
           # Skip if no changes and no comment (unless update_with_comment_only is true)
           # Match audited gem behavior: only skip if changes are empty AND comment is blank
@@ -36,7 +38,7 @@ module ActiveVersion
 
         def audit_destroy
           unless new_record?
-            write_audit(action: "destroy", audited_changes: audited_attributes,
+            write_audit(action: "destroy", audited_changes: audited_attributes(destroying: true),
               comment: audit_comment)
           end
         end

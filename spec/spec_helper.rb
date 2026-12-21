@@ -139,7 +139,6 @@ RSpec.configure do |config|
   # Do NOT clear the registry: models register at load time and revision/audit
   # callbacks rely on class state; clearing breaks integration specs when run in full suite.
   config.before do
-    ActiveVersion::Instrumentation.reset_listening_cache! if defined?(ActiveVersion::Instrumentation)
     ActiveVersion.context = {}
     ActiveVersion.clear_context!
     ActiveVersion.auditing_enabled = true
@@ -165,15 +164,13 @@ RSpec.configure do |config|
     metadata[:type] = :integration
   end
 end
-require "polyrun/rspec"
-Polyrun::RSpec.install_sharded_formatter_compat!
-Polyrun::RSpec.install_failure_fragments!
-Polyrun::RSpec.install_worker_ping!
-Polyrun::RSpec.install_example_debug!
-Polyrun::RSpec.install_example_rails_logging!
-Polyrun::RSpec.install_example_timeout!
-Polyrun::RSpec.install_example_prosopite!
-if %w[1 true yes].include?(ENV["POLYRUN_SPEC_QUALITY"]&.to_s&.downcase)
-  Polyrun::RSpec.install_spec_quality!
-end
+require "polyrun/rspec_support"
+Polyrun::RSpecSupport.install_sharded_formatter_compat!
+Polyrun::RSpecSupport.install_failure_fragments!
+Polyrun::RSpecSupport.install_worker_ping!
+Polyrun::RSpecSupport.install_example_debug!
+Polyrun::RSpecSupport.install_example_rails_logging!
+Polyrun::RSpecSupport.install_example_timeout!
+Polyrun::RSpecSupport.install_example_prosopite!
+Polyrun::RSpecSupport.install_spec_quality!
 require_relative "support/junit_formatter"

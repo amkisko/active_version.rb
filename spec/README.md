@@ -18,6 +18,7 @@ bin/rspec --fail-fast
 
 # For verbose output
 DEBUG=1 bin/rspec
+SPEC_VERBOSE=1 bin/rspec spec/release_metrics_spec.rb
 
 # Run single spec file at exact line number
 DEBUG=1 bin/rspec spec/active_version/configuration_inheritance_spec.rb:21
@@ -28,6 +29,97 @@ bin/rspec spec/active_version/audits/
 # Run integration tests only
 bin/rspec spec/integration/
 ```
+
+## History properties and mutations
+
+Run `make test-history` to repeat the CI checks on an in-memory SQLite database. Use `make properties` for the generated histories and invariants alone, or `make mutate` for the mutation checks. `make test` runs lint, both history checks and parallel RSpec. Polyrun loads [the history properties](properties/history.rb) only in the `history` suite. RSpec uses the configured database.
+
+- `audit_replay` generates sequences of JSON values with retention limits from one to four. It checks old and new titles, retained versions and every retained snapshot against the inputs after each write. The explicit example includes a two-element array, null and false.
+- `revision_branch` shares [the RSpec model](support/revision_trace.rb). It compares the loaded and stored titles, cursor and ordered snapshots with the model initially and after every command. Commands include writes, unchanged saves, undo, appending undo, redo, rolled-back edits and reads. Reading a stored version must return a read-only copy with its original title. Reading the next unused version must return `nil`. Unavailable navigation must return false and leave the observation unchanged.
+- `mutate` runs a passing control and repeats both properties in separate project copies with operator and method body mutations in `new_attributes`, `old_attributes`, `at_version` and `current_version`. The selection is in [polyrun.yml](../polyrun.yml). A survivor or incomplete run fails the command. `make mutate` prints the killed and survived counts. The Polyrun command below prints the full JSON report. The separate history mutation script below covers hand-written changes outside these operators.
+
+Use the seed and zero-based index from the failing property's `replay` field. For a machine, repeat the reported step count. For an explicit example, replace `--index` with `--example-index`. Shrinking applies to audit inputs. No generated inputs are saved.
+
+```sh
+./bin/polyrun --suite history property run --id audit_replay --seed 42 --cases 60 --shrink
+./bin/polyrun --suite history property replay --id audit_replay --seed 1729 --index 0
+./bin/polyrun --suite history property replay --id revision_branch --seed 1729 --index 0 --steps 25
+./bin/polyrun --suite history mutate --workers 2
+```
+
+## History regression checks
+
+The integration suite runs eight deterministic 20-command revision traces. On a mismatch it removes commands until no single deletion reproduces a failure. The reported tuple contains the remaining commands, expected state and observed state. Set `HISTORY_SEED` to the reported seed to start the next eight traces there.
+
+```sh
+HISTORY_SEED=1730 bin/rspec spec/integration/revision_traces_spec.rb
+HISTORY_TRIPLES=1 bin/rspec spec/integration/revision_traces_spec.rb
+bin/rspec spec/integration/revision_boundaries_spec.rb spec/integration/revision_writers_spec.rb
+bundle exec ruby benchmarks/audit_batch.rb --self-test
+bundle exec ruby benchmarks/audit_batch.rb --revisions 100
+bundle exec ruby benchmarks/revision_navigation.rb --self-test
+bundle exec ruby benchmarks/revision_navigation.rb 100
+bundle exec ruby usr/scripts/check_audit_schedules.rb
+bundle exec ruby usr/scripts/check_history_mutations.rb
+bundle exec ruby benchmarks/audit_depth.rb --self-test
+for depth in 10 100 1000 10000 100000; do
+  bundle exec ruby benchmarks/audit_depth.rb "$depth" --check || exit 1
+done
+```
+
+The optional de Bruijn example covers each of the 343 consecutive command triples once per write mode. With setup and overlaps it checks 458 steps with partial updates and another 458 with full writes. It checks the source, cursor and snapshots after every step. Separate two-editor examples test conflicts, aborted writes and actual waits on PostgreSQL. The revision batch probe reports batch size, reads, allocations, CPU and wall milliseconds, build and insert p95 milliseconds and SQLite bytes. Run in fresh processes. See [the revision pressure run](../docs/issues/20261219100221_revision-branch-and-writer-pressure.md).
+
+For the [PostgreSQL pressure checks](../docs/issues/20261219141743_postgresql-navigation-and-wide-audits.md), set `TEST_DB_NAME` and the connection variables for a disposable database where the test user can create a schema. Each invocation rolls back its own schema. Run samples sequentially in fresh processes.
+
+```sh
+bundle exec ruby benchmarks/postgresql_history.rb --self-test
+bundle exec ruby benchmarks/postgresql_history.rb audit 160
+bundle exec ruby benchmarks/postgresql_history.rb branch 500
+```
+
+For the [writer pressure checks](../docs/issues/20261219154834_postgresql-callback-writers.md), use a local PostgreSQL socket in `PGHOST`, a disposable `TEST_DB_NAME` and no `DATABASE_URL`. Each process creates an isolated schema, commits writes from separate connections, checks history and drops the schema. Run each load at least three times. The optional transfer probe uses the Active Record 8.1 PostgreSQL adapter.
+
+```sh
+bundle exec ruby benchmarks/postgresql_writers.rb --self-test
+bundle exec ruby benchmarks/postgresql_writers.rb 1
+bundle exec ruby benchmarks/postgresql_writers.rb 4 --independent
+bundle exec ruby benchmarks/postgresql_writers.rb 4
+bundle exec ruby benchmarks/postgresql_writers.rb 8
+bundle exec ruby benchmarks/postgresql_writers.rb 4 --observe
+bundle exec ruby benchmarks/postgresql_writers.rb 4 --transfer
+```
+
+The [audit replay checks](../docs/issues/20261219213637_audit-replay-and-capture.md) compare each retained version with a freshly reloaded source snapshot across four encodings and three retention limits. They also simulate a database skipping either write. Run the allocation profile separately from timing. It counts library allocation sites for one warmed batch with garbage collection paused.
+
+```sh
+bin/rspec spec/integration/{audit_replay_codecs,audit_projection}_spec.rb
+bundle exec ruby benchmarks/audit_batch.rb 25 --capture --profile
+bundle exec ruby benchmarks/audit_batch.rb 25 --capture
+```
+
+The [history codec checks](../docs/issues/20261219212053_history-column-codecs.md) run on SQLite and PostgreSQL. They compare stored and decoded values across callbacks, single statements, batches and captured writes. The combined batch checks the Cartesian product of nine JSON inputs in two columns. Encryption uses a random test key held in memory.
+
+```sh
+bin/rspec spec/integration/{history_codecs,audit_payload_writers,history_identity_writers}_spec.rb
+```
+
+Run the [interruption and identity checks](../docs/issues/20261219204723_history-interruptions-and-identity.md) with the same disposable database. The test role must be able to cancel a statement on another of its own sessions. The tests verify the blocking connection before cancelling the waiter. The identity checks include 501 distinct keys and a repeated event across a 500-key page boundary.
+
+```sh
+bundle exec rspec spec/integration/{history_interruptions,history_identity_writers}_spec.rb spec/active_version/error_handling_spec.rb
+```
+
+For the [wide writer comparison](../docs/issues/20261219202427_full-writes-and-isolation.md), `BODY_BYTES` sets a deterministic payload of 1 to 262144 bytes. `SQL_DELAY_MS` adds a local pause of 0 to 10 ms after each uncached worker statement. It simulates waiting for a response. The transfer check limits returned field bytes to 64 per update when a condition skips snapshots. The same run still verifies the title chain and final body.
+
+```sh
+BODY_BYTES=65536 bundle exec ruby benchmarks/postgresql_writers.rb 4
+BODY_BYTES=65536 SQL_DELAY_MS=2 bundle exec ruby benchmarks/postgresql_writers.rb 4
+BODY_BYTES=65536 bundle exec ruby benchmarks/postgresql_writers.rb 4 --transfer --conditional-skip
+```
+
+The [navigation probe](../docs/issues/20261219103324_translation-trigger-and-navigation.md) checks each undo and redo against the expected title and cursor. It reports depth, reads, allocations, CPU and wall milliseconds, undo and redo p95 milliseconds and SQLite bytes. Run each sample in a fresh process.
+
+The scheduler checks a bounded model. Run `spec/integration/audit_batch_writers_spec.rb` on a disposable PostgreSQL test database to check real locks. The mutation check copies the library into a temporary directory, tests the control and each variant separately on SQLite, and fails if a mutation survives or becomes stale. The depth probe compares complete history with three retained events. See [measurements and field definitions](../docs/issues/20261219092519_history-traces-and-depth.md) before comparing timings.
 
 ## Test Structure
 

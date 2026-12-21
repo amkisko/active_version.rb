@@ -1,4 +1,4 @@
-require "json"
+# frozen_string_literal: true
 
 module ActiveVersion
   module Audits
@@ -9,52 +9,77 @@ module ActiveVersion
 
         private
 
-        def audited_changes(for_touch: false, exclude_readonly_attrs: false)
-          all_changes = if for_touch
-            # For touch operations, use changes that will be saved
-            respond_to?(:changes_to_save) ? changes_to_save : changes
-          elsif persisted?
-            # For updates to persisted records, use changes that will be saved
-            (respond_to?(:changes_to_save) && !changes_to_save.empty?) ? changes_to_save : changes
+        def audited_changes(for_touch: false, exclude_readonly_attrs: false, lock_source: false)
+          all_changes = if (for_touch || persisted?) && respond_to?(:changes_to_save)
+            changes_to_save
           else
-            # For new records, use all changes
             changes
           end
 
-          all_changes = all_changes.except(*self.class.readonly_attributes.to_a) if exclude_readonly_attrs
+          all_changes = all_changes.except(*self.class.readonly_attributes.to_a) if exclude_readonly_attrs && !self.class.readonly_attributes.empty?
 
-          # Filter by only/except options
-          filtered_changes = if audited_options[:only].present?
-            all_changes.slice(*audited_options[:only])
-          else
-            all_changes.except(*non_audited_columns)
-          end
+          options = audited_options
+          filtered_changes = filter_audit_columns(all_changes, options)
+
+          reconcile_audit_changes(filtered_changes, options) if lock_source
 
           # Normalize, redact, and filter
           filtered_changes = normalize_enum_changes(filtered_changes)
-          filtered_changes = redact_values(filtered_changes)
-          filtered_changes = filter_encrypted_attrs(filtered_changes)
-          filtered_changes.to_hash
+          redact_values(filtered_changes, options, pairs: true).to_hash
         end
 
-        def audited_attributes
-          attrs = attributes.except(*non_audited_columns)
-          attrs = redact_values(attrs)
-          attrs = filter_encrypted_attrs(attrs)
-          normalize_enum_changes(attrs)
-        end
-
-        def non_audited_columns
-          @non_audited_columns ||= begin
-            default_ignored = [self.class.primary_key, self.class.inheritance_column] | ActiveVersion.config.ignored_attributes.map(&:to_s)
-            if audited_options[:only].present?
-              (self.class.column_names | default_ignored) - audited_options[:only]
-            elsif audited_options[:except].present?
-              default_ignored | audited_options[:except]
-            else
-              default_ignored
-            end
+        def reconcile_audit_changes(changes, options)
+          # Full writes can overwrite a peer's changes even when this object is clean.
+          columns = changes.keys
+          unless partial_updates?
+            columns |= attributes_for_update(attribute_names) - non_audited_columns(options)
           end
+          return if columns.empty? && audit_comment.blank?
+
+          stored = history_before_write(options[:identity_resolver]) { audit_update_columns(columns, options) }
+          return unless stored
+
+          columns.each do |name|
+            next unless stored.key?(name)
+
+            pair = changes[name] ||= [nil, self[name]]
+            pair[0] = stored[name]
+            changes.delete(name) if pair.first == pair.last
+          end
+        end
+
+        def audit_update_columns(columns, options)
+          if options[:storage].to_sym == :mirror_columns
+            columns |= (audit_class.column_names & self.class.column_names) - non_audited_columns(options)
+          end
+          revisions = self.class.revision_options if self.class.respond_to?(:revision_options)
+          return columns unless revisions && revisions[:auto] && revisions[:on].include?(:update)
+          # A conditional callback decides later. Do not fetch its payload speculatively.
+          return columns if revisions[:if] || revisions[:unless] || !self.class.class_revision_enabled?
+
+          columns | revision_payload_columns
+        end
+
+        def audited_attributes(destroying: false)
+          options = audited_options
+          attrs = filter_audit_columns(attributes, options)
+          if destroying
+            previous = history_before_write(options[:identity_resolver]) { self.class.column_names - non_audited_columns(options) }
+            attrs.merge!(previous ? filter_audit_columns(previous, options) : attributes_in_database.slice(*attrs.keys))
+          end
+          redact_values(normalize_enum_changes(attrs), options, pairs: false)
+        end
+
+        def filter_audit_columns(values, options)
+          return values.slice(*options[:only]).except(*options[:except]) if options[:only].present?
+
+          values.except(*non_audited_columns(options))
+        end
+
+        def non_audited_columns(options = audited_options)
+          ignored = [*self.class.primary_key, self.class.inheritance_column, *ActiveVersion.config.ignored_attributes.map(&:to_s)]
+          ignored = (self.class.column_names | ignored) - options[:only] if options[:only].present?
+          options[:except].empty? ? ignored : ignored | options[:except]
         end
 
         def normalize_enum_changes(changes)
@@ -72,49 +97,26 @@ module ActiveVersion
           changes
         end
 
-        def redact_values(filtered_changes)
+        def redact_values(values, options, pairs:)
           filter_attr_values(
-            audited_changes: filtered_changes,
-            attrs: audited_options[:redacted],
-            placeholder: audited_options[:redaction_value] || REDACTED
+            audited_changes: values, attrs: options[:redacted],
+            placeholder: options[:redaction_value] || REDACTED, pairs: pairs
+          )
+          return values unless respond_to?(:encrypted_attributes) && encrypted_attributes.present?
+
+          filter_attr_values(
+            audited_changes: values, attrs: Array(encrypted_attributes).map(&:to_s), pairs: pairs
           )
         end
 
-        def filter_encrypted_attrs(filtered_changes)
-          return filtered_changes unless respond_to?(:encrypted_attributes)
-
-          filter_attr_values(
-            audited_changes: filtered_changes,
-            attrs: Array(encrypted_attributes).map(&:to_s),
-            placeholder: "[FILTERED]"
-          )
-        end
-
-        def filter_attr_values(audited_changes: {}, attrs: [], placeholder: "[FILTERED]")
+        def filter_attr_values(audited_changes: {}, attrs: [], placeholder: "[FILTERED]", pairs: false)
           attrs.each do |attr|
             next unless audited_changes.key?(attr)
 
-            changes = audited_changes[attr]
-            values = changes.is_a?(Array) ? changes.map { placeholder } : placeholder
-
-            audited_changes[attr] = values
+            # A snapshot must not reveal collection length through the number of masks.
+            audited_changes[attr] = pairs ? [placeholder, placeholder] : placeholder
           end
-
           audited_changes
-        end
-
-        def prepare_sql_values(changes)
-          h = changes.each_with_object({}) do |(k, v), acc|
-            acc[k] = v.last if v.is_a?(Array)
-            acc[k] = v unless v.is_a?(Array)
-            if acc[k].is_a?(Hash) || acc[k].is_a?(Array)
-              acc[k] = ActiveVersion.json_encode(acc[k])
-            end
-          end
-          # Arel INSERT uses keys as column names; stringify so :action / mirror :attrs match
-          # string keys from column_mapper and so symbol + string for the same column cannot
-          # both appear (PG::DuplicateColumn).
-          h.transform_keys(&:to_s)
         end
       end
     end

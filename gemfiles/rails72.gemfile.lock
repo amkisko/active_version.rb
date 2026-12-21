@@ -1,7 +1,7 @@
 PATH
   remote: ..
   specs:
-    active_version (2.1.2)
+    active_version (2.2.0)
       activesupport (>= 7.2.3.2, < 9.0)
 
 GEM
@@ -108,7 +108,7 @@ GEM
     pg (1.6.3-x86_64-darwin)
     pg (1.6.3-x86_64-linux)
     pg (1.6.3-x86_64-linux-musl)
-    polyrun (2.2.9)
+    polyrun (3.3.1)
     pp (0.6.4)
       prettyprint
     prettyprint (0.2.0)
@@ -284,7 +284,7 @@ DEPENDENCIES
   bundler-audit (~> 0.9)
   parallel (~> 1.26)
   pg (~> 1.5)
-  polyrun (>= 2.2.9)
+  polyrun (~> 3.3, >= 3.3.1)
   prosopite (~> 2.0)
   rake (~> 13)
   rbs (~> 3)
@@ -304,7 +304,7 @@ DEPENDENCIES
 CHECKSUMS
   actionpack (7.2.3.2) sha256=c1fbb1c4df0f2473ee064ab1412fc2a44c2c2ef337924c5ba3c7998c8529652b
   actionview (7.2.3.2) sha256=42bfd966040c93271dfa9f3243d73c40aa0228108696f956e1f287f3b02edc01
-  active_version (2.1.2)
+  active_version (2.2.0)
   activemodel (7.2.3.2) sha256=3777c67cd8dd1560f30387523013dacb370a0a1cf532037410887819e4416927
   activerecord (7.2.3.2) sha256=e62d24ba7e5f820d24ed122eb9225491b0aaa8398778783b400067c3467285c7
   activesupport (7.2.3.2) sha256=ddc90d11dd88086d78ace03407fe3c2a3f5c8853c3c3046313db5ed823ef3312
@@ -350,7 +350,7 @@ CHECKSUMS
   pg (1.6.3-x86_64-darwin) sha256=ee2e04a17c0627225054ffeb43e31a95be9d7e93abda2737ea3ce4a62f2729d6
   pg (1.6.3-x86_64-linux) sha256=5d9e188c8f7a0295d162b7b88a768d8452a899977d44f3274d1946d67920ae8d
   pg (1.6.3-x86_64-linux-musl) sha256=9c9c90d98c72f78eb04c0f55e9618fe55d1512128e411035fe229ff427864009
-  polyrun (2.2.9) sha256=0ea6ea3590f3756e30fc5adb2358129ba4142cb1b86ebd7da975873444970ec3
+  polyrun (3.3.1) sha256=2464aaed3324d7b28021f6cbd5b438e5fa436ad7f1a5edc810dbf02b370a2c78
   pp (0.6.4) sha256=dfcb0fce700c41456265922884f9fe195d7fbb0674a3578e6c0f69588e82b570
   prettyprint (0.2.0) sha256=2bc9e15581a94742064a3cc8b0fb9d45aae3d03a1baa6ef80922627a0766f193
   prism (1.9.0) sha256=7b530c6a9f92c24300014919c9dcbc055bf4cdf51ec30aed099b06cd6674ef85

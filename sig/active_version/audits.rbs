@@ -35,7 +35,7 @@ module ActiveVersion
       def auditing_enabled: () -> bool
       def audits: () -> untyped
       def active_audits: () -> Array[untyped]
-      def audited_changes: (?for_touch: bool, ?exclude_readonly_attrs: bool) -> Hash[String, untyped]
+      def audited_changes: (?for_touch: bool, ?exclude_readonly_attrs: bool, ?lock_source: bool) -> Hash[String, untyped]
     end
 
     module AuditRecord
@@ -100,14 +100,12 @@ module ActiveVersion
     end
 
     module ChangeFilters
-      def audited_changes: (?for_touch: bool, ?exclude_readonly_attrs: bool) -> Hash[String, untyped]
-      def audited_attributes: () -> Hash[String, untyped]
+      def audited_changes: (?for_touch: bool, ?exclude_readonly_attrs: bool, ?lock_source: bool) -> Hash[String, untyped]
+      def audited_attributes: (?destroying: bool) -> Hash[String, untyped]
       def non_audited_columns: () -> Array[String]
       def normalize_enum_changes: (Hash[String, untyped] changes) -> Hash[String, untyped]
-      def redact_values: (Hash[String, untyped] filtered_changes) -> Hash[String, untyped]
-      def filter_encrypted_attrs: (Hash[String, untyped] filtered_changes) -> Hash[String, untyped]
-      def filter_attr_values: (?audited_changes: Hash[String, untyped], ?attrs: Array[Symbol | String], ?placeholder: String) -> Hash[String, untyped]
-      def prepare_sql_values: (Hash[untyped, untyped] changes) -> Hash[untyped, untyped]
+      def redact_values: (Hash[String, untyped] values, Hash[Symbol, untyped] options, pairs: bool) -> Hash[String, untyped]
+      def filter_attr_values: (?audited_changes: Hash[String, untyped], ?attrs: Array[Symbol | String], ?placeholder: String, ?pairs: bool) -> Hash[String, untyped]
     end
 
     module AuditCallbacks

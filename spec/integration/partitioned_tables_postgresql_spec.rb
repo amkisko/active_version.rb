@@ -92,6 +92,19 @@ RSpec.describe "ActiveVersion on partitioned tables (PostgreSQL)", type: :integr
     ).to eq(REVISIONS_DEFAULT)
   end
 
+  it "truncates only the selected composite revision keys across partitions" do
+    post = PartitionedPost.create!(id: 150_010, title: "before")
+    peer = PartitionedPost.create!(title: "peer")
+    %w[middle live].each do |title|
+      post.update!(title: title)
+      peer.update!(title: title)
+    end
+    expect(post.switch_to!(1)).to be(true)
+    post.update!(title: "next")
+    expect(post.revisions.pluck(:version, :title)).to eq([[1, "before"]])
+    expect(peer.revisions.order(:version).pluck(:title)).to eq(%w[peer middle])
+  end
+
   it "supports param_to_id/id_to_param for composite ids in find/where flows" do
     post = PartitionedPost.create!(id: 150_500, title: "v1")
     post.update!(title: "v2")

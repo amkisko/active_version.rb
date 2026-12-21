@@ -184,11 +184,10 @@ RSpec.describe ActiveVersion::Audits::AuditRecord do
         audited_changes: {"title" => ["old", "new"]}.to_json
       )
 
-      allow(audit).to receive(:respond_to?).and_call_original
-      allow(audit).to receive(:respond_to?).with(:auditable).and_return(false)
-
-      expect(ActiveVersion::Instrumentation).to receive(:instrument_audit_created).with(audit, an_instance_of(Post))
-      audit.send(:instrument_audit_created)
+      sources = []
+      listener = ->(*args) { sources << args.last[:auditable] }
+      ActiveSupport::Notifications.subscribed(listener, "audit.active_version") { audit.save! }
+      expect(sources).to eq([post])
     end
 
     it "sets audit user from current_user_method when RequestStore is empty" do

@@ -71,11 +71,13 @@ module ActiveVersion
 
         # Get current version number (or version we're at after switch_to!/undo!)
         def current_version
-          ptr = instance_variable_get(:@active_version_pointer)
-          return ptr if ptr
-          version_column = revision_version_column
-          revisions_scope.maximum(version_column) || 0
+          @active_version_pointer&.version || stored_revision_version
         end
+
+        def stored_revision_version(identity = active_version_revision_identity_map)
+          revisions_scope(identity).maximum(revision_version_column) || 0
+        end
+        private :stored_revision_version
 
         # Get revision at specific version
         def at_version(version)
@@ -137,29 +139,16 @@ module ActiveVersion
           revisions_scope.where("created_at > ?", time).order(version_column => :asc).first
         end
 
-        def revisions_scope
+        def revisions_scope(identity = active_version_revision_identity_map)
           revision_class = self.class.revision_class
-          revision_class.where(active_version_revision_identity_map)
+          revision_class.where(identity)
         end
 
         def build_revision_dup(revision_entry, time = nil)
           return nil unless revision_entry
 
           dup.tap do |revision|
-            version_column = revision_version_column
-            foreign_keys = Array(self.class.revision_class.source_foreign_key).map(&:to_s)
-
-            attrs = revision_entry.attributes.except(
-              "id",
-              "created_at",
-              "updated_at",
-              version_column.to_s,
-              *foreign_keys
-            )
-            # Filter out deleted columns
-            attrs.delete_if { |k, _v| deleted_column?(k) }
-
-            revision.assign_attributes(attrs)
+            revision.assign_attributes(revision_payload(revision_entry.attributes))
             revision.instance_variable_set(:@new_record, false)
             revision.instance_variable_set(:@persisted, true)
             revision.readonly!

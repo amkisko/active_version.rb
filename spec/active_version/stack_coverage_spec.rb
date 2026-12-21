@@ -147,22 +147,13 @@ RSpec.describe "Stack coverage (audit / revision / SQL builders)" do
       expect(sql).to include("INSERT")
     end
 
-    it "builds ON CONFLICT DO NOTHING when upsert has only conflict columns" do
-      sql = PostRevision.send(
-        :build_combined_insert_sql,
-        PostRevision,
-        [{"post_id" => 1, "version" => 1}],
-        upsert: true,
-        conflict_target: [:post_id, :version]
-      )
-      expect(sql).to include("DO NOTHING")
-    end
-
-    it "normalizes Date values in prepare_sql_value" do
-      d = Date.new(2024, 6, 1)
-      v = PostRevision.send(:prepare_sql_value, d)
-      expect(v).to be_a(Time)
-      expect(v.utc_offset).to eq(0)
+    it "updates the selected version without changing the time it was first inserted" do
+      post = Post.create!(title: "first")
+      original = Time.utc(2024, 6, 1)
+      PostRevision.connection.execute(post.revision_sql(version: 1, timestamp: original))
+      post.title = "second"
+      PostRevision.connection.execute(post.revision_sql(version: 1, upsert: true))
+      expect(post.revisions.pluck(:version, :title, :created_at)).to eq([[1, "second", original]])
     end
   end
 

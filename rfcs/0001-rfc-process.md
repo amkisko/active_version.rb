@@ -5,7 +5,7 @@
 - Status: Proposed
 - Created: 2026-08-17
 - Updated: 2026-08-18
-- Author: Andrei Makarov
+- Author: Andrei Makarov (@amkisko)
 - Stakeholders: project maintainers
 - Feedback until: 2026-08-31
 

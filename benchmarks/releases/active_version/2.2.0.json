@@ -1,0 +1,53 @@
+{
+  "schema": 1,
+  "kind": "gem_size",
+  "name": "active_version",
+  "version": "2.2.0",
+  "context": {
+    "repository": "amkisko/active_version.rb",
+    "workflow": "local",
+    "job": "release",
+    "step": "measure gems",
+    "run": "2026-12-21T11:11:47.945351Z",
+    "runner": "arm64-darwin24",
+    "ruby": "4.0.2",
+    "rubygems": "4.0.6",
+    "started_at": "2026-12-21T11:11:47.945351Z",
+    "finished_at": "2026-12-21T11:11:47.967796Z"
+  },
+  "build": {
+    "kind": "build_time",
+    "started_at": "2026-12-21T11:11:47.838893Z",
+    "finished_at": "2026-12-21T11:11:47.945343Z",
+    "wall_seconds": 0.106443
+  },
+  "platforms": {
+    "ruby": {
+      "bytes": 84992,
+      "sha256": "bc6a37525fa445726e58d3a1d3e599caf6b5b58926a437deaa0e7e7f7ef1d0b6",
+      "payload_bytes": 355018,
+      "files": 78,
+      "binary_files": 0,
+      "lines": 9011,
+      "words": 40616,
+      "unique_words": 1913,
+      "frequencies": {
+        "end": 1292,
+        "column": 1234,
+        "version": 1068,
+        "class": 914,
+        "def": 842,
+        "audit": 837,
+        "name": 730,
+        "revision": 676,
+        "to": 653,
+        "if": 619,
+        "self": 505,
+        "options": 480,
+        "for": 477,
+        "activeversion": 442,
+        "active": 384
+      }
+    }
+  }
+}

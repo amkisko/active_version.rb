@@ -51,11 +51,11 @@ module ActiveVersion
       end
 
       def audit_table_name
-        "#{table_name}_audits"
+        "#{file_name}_audits"
       end
 
       def revision_table_name
-        "#{table_name}_revisions"
+        "#{file_name}_revisions"
       end
 
       def auditable_type

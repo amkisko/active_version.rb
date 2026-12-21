@@ -1,3 +1,4 @@
+require "active_version/history_transactions"
 require "securerandom"
 require "active_version/audits/has_audits/change_filters"
 require "active_version/audits/has_audits/audit_callbacks"
@@ -9,6 +10,7 @@ module ActiveVersion
     # Concern for models that have audits
     module HasAudits
       extend ActiveSupport::Concern
+      include HistoryTransactions
       include ChangeFilters
       include AuditCallbacks
       include AuditWriter
@@ -322,7 +324,7 @@ module ActiveVersion
         end
 
         def normalize_audited_options(options)
-          {
+          safe_dup_audited_option_value({
             on: Array.wrap(options[:on] || [:create, :update, :destroy]),
             only: options.key?(:only) ? Array.wrap(options[:only]).map(&:to_s) : nil,
             except: Array.wrap(options[:except] || []).map(&:to_s),
@@ -341,7 +343,7 @@ module ActiveVersion
             class_name: options[:class_name], # For dynamically created classes, specify the class name to use
             error_behavior: options[:error_behavior],
             table_name: options[:table_name]
-          }
+          })
         end
 
         def normalize_identity_columns(value)
@@ -401,13 +403,7 @@ module ActiveVersion
             end
           end
 
-          # Merge normalized options with existing thread-local overrides
-          # paper_trail pattern: merge into existing, then set
-          thread_local_overrides = (current || {}).dup
-          thread_local_overrides.merge!(normalized)
-          # Set thread-local value - ensure it's a hash so it can be read back
-          # Store the merged overrides in Thread.current (use dup to avoid reference issues)
-          ActiveVersion.store_set(thread_key, thread_local_overrides.is_a?(Hash) ? thread_local_overrides.dup : {})
+          ActiveVersion.store_set(thread_key, (current || {}).merge(safe_dup_audited_option_value(normalized)))
           yield
         ensure
           ActiveVersion.store_set(thread_key, current)
@@ -422,40 +418,28 @@ module ActiveVersion
         private
 
         def install_thread_local_audited_options_reader!
-          unless singleton_class.method_defined?(:audited_options_without_thread_local, false)
-            singleton_class.alias_method :audited_options_without_thread_local, :audited_options
+          define_singleton_method :audited_options_without_thread_local do
+            safe_dup_audited_option_value(class_audited_options)
           end
 
           define_singleton_method :audited_options do
-            class_level = send(:class_audited_options)
-            key = send(:audited_current_options_key)
-            thread_local = ActiveVersion.store_get(key)
-
-            result = if class_level.is_a?(Hash)
-              class_level.each_with_object({}) do |(k, v), hash|
-                hash[k] = safe_dup_audited_option_value(v)
-              end
-            else
-              {}
-            end
-
-            if thread_local.is_a?(Hash) && !thread_local.empty?
-              thread_local.each do |k, v|
-                result[k] = v
-              end
-            end
-
-            result
+            safe_dup_audited_option_value(current_audited_options)
           end
-          @active_version_audited_options_wrapped = true
+        end
+
+        def current_audited_options
+          overrides = ActiveVersion.store_get(audited_current_options_key)
+          overrides ? class_audited_options.merge(overrides) : class_audited_options
         end
 
         def safe_dup_audited_option_value(value)
           case value
           when Hash
-            value.each_with_object({}) { |(k, v), hash| hash[k] = safe_dup_audited_option_value(v) }
+            value.transform_values { |item| safe_dup_audited_option_value(item) }
           when Array
             value.map { |item| safe_dup_audited_option_value(item) }
+          when String
+            value.dup
           else
             value
           end
@@ -463,33 +447,9 @@ module ActiveVersion
 
         # Get the base class_attribute value without thread-local merging
         def class_audited_options
-          # Try to get from instance variable first (most direct)
-          if instance_variable_defined?(:@audited_options_base)
-            value = instance_variable_get(:@audited_options_base)
-            return value.dup if value&.is_a?(Hash)
-          end
-          # If not set, try superclass
-          if respond_to?(:superclass) && superclass
-            if superclass.instance_variable_defined?(:@audited_options_base)
-              value = superclass.instance_variable_get(:@audited_options_base)
-              if value&.is_a?(Hash)
-                # Store it for future use
-                @audited_options_base = value.dup
-                return value.dup
-              end
-            end
-            # Try calling superclass method if it exists
-            if superclass.respond_to?(:class_audited_options, true)
-              value = superclass.send(:class_audited_options)
-              if value&.is_a?(Hash)
-                # Store it for future use
-                @audited_options_base = value.dup
-                return value.dup
-              end
-            end
-          end
-          # Return empty hash if nothing found
-          # This ensures merge works correctly even if base is not set
+          return @audited_options_base if @audited_options_base.is_a?(Hash)
+          return superclass.send(:class_audited_options) if superclass.respond_to?(:class_audited_options, true)
+
           {}
         end
 
@@ -616,17 +576,13 @@ module ActiveVersion
         public :audit_on_create, :audit_on_update, :audit_on_destroy, :audit_on_touch
 
         def revision_with(attributes, id: nil)
-          # Create a new instance with reconstructed attributes
-          # This ensures we start with a clean slate
-          attrs_to_assign = attributes.except(:audit_version).stringify_keys
-
-          # Filter out deleted columns
-          attrs_to_assign.slice!(*column_names)
-
+          # History already contains application-normalized values. Reapply the
+          # attribute types without invoking application writers a second time.
           revision = new
-          revision.assign_attributes(attrs_to_assign)
-
-          # Set id and persisted state after attributes are set
+          attributes.each do |name, value|
+            revision[name] = value if column_names.include?(name.to_s)
+          end
+          revision.audit_version = attributes[:audit_version]
           revision.id = id if id
           revision.instance_variable_set(:@new_record, false)
           revision.instance_variable_set(:@persisted, true)
@@ -663,7 +619,7 @@ module ActiveVersion
 
         # Get all audits up to and including the specified version
         version_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :version)
-        audits_list = audits.where("#{version_column} <= ?", version).order(version_column => :asc).to_a
+        audits_list = replay_rows(audits.where(audit_class.arel_table[version_column].lteq(version)), version_column)
         return nil if audits_list.empty?
 
         self.class.revision_with audit_class.reconstruct_attributes(audits_list), id: id
@@ -677,7 +633,7 @@ module ActiveVersion
         raise ActiveVersion::FutureTimeError, "Future state cannot be known" if time_obj.future?
 
         version_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :version)
-        audits_list = audits.up_until(time_obj).order(version_column => :asc).to_a
+        audits_list = replay_rows(audits.up_until(time_obj), version_column)
         # If no audits found for the time, return the earliest audit if it exists (for times before creation)
         if audits_list.empty?
           earliest_audit = audits.order(version_column => :asc).first
@@ -703,7 +659,7 @@ module ActiveVersion
 
         attrs = {
           action: action,
-          audited_changes: audited_changes,
+          audited_changes: (action == "update") ? audited_changes : audited_attributes,
           comment: audit_comment
         }
         attrs[:associated] = send(audit_associated_with) unless audit_associated_with.nil?
@@ -729,24 +685,17 @@ module ActiveVersion
           end
         end
         changes[comment_column] = attrs[:comment] if attrs[:comment].present?
-        changes[context_column] = attrs[:audited_context] if attrs[:audited_context].present?
-        changes.merge!(active_version_audit_identity_map)
-        changes["#{auditable_column}_type"] = self.class.name
-        changes[version_column] = (attrs[:action] == "create") ? 1 : (audits.maximum(version_column) || 0) + 1
+        context = ActiveVersion::Audits.context
+        context.merge!(audit_context.stringify_keys) if audit_context.is_a?(Hash)
+        changes[context_column] = context if context.any?
+        owner = active_version_audit_identity_map
+        owner["#{auditable_column}_type"] = active_version_auditable_type
+        changes.merge!(owner)
+        changes[version_column] = (action == "create") ? 1 : audit_class.where(owner).maximum(version_column).to_i + 1
         changes[:created_at] = Time.current
         changes[:updated_at] = Time.current
 
-        # Prepare SQL-safe values
-        changes = prepare_sql_values(changes)
-        changes["created_at"] ||= Time.current
-
-        # Build SQL using Arel
-        stmt = Arel::InsertManager.new
-        table = Arel::Table.new(audit_class.table_name)
-        stmt.into(table)
-        changes.keys.each { |key| stmt.columns << table[key] }
-        stmt.values = stmt.create_values(changes.values)
-        sql = stmt.to_sql
+        sql = HistorySQL.insert_audits(audit_class, [changes])
 
         # Instrument SQL generation
         ActiveVersion::Instrumentation.instrument_audit_sql_generated(self, sql)
@@ -772,6 +721,26 @@ module ActiveVersion
       end
 
       private
+
+      def current_audited_options
+        self.class.send(:current_audited_options)
+      end
+
+      def replay_rows(scope, version)
+        ordered = scope.reorder(version => :asc)
+        klass = scope.klass
+        changes = klass.audit_column_for(:changes)
+        return ordered.to_a unless klass.column_names.include?(changes.to_s) && comparable_audit_json?(klass, changes)
+
+        # Empty JSON contributes no fields. Preserve the existing blank snapshot
+        # when the requested prefix consists entirely of discarded events.
+        rows = if klass.native_json_payload_column?(changes)
+          ordered.where("CAST(#{klass.connection.quote_column_name(changes)} AS TEXT) <> ?", "{}")
+        else
+          ordered.where(klass.arel_table[changes].not_eq("{}"))
+        end.to_a
+        rows.empty? ? ordered.reverse_order.limit(1).to_a : rows
+      end
 
       def presence_of_audit_comment
         if comment_required_state?
@@ -803,8 +772,9 @@ module ActiveVersion
         return false unless ActiveVersion.auditing_enabled
 
         # Check if/unless conditions
-        return false unless run_conditional_check(audited_options[:if])
-        return false unless run_conditional_check(audited_options[:unless], matching: false)
+        options = current_audited_options
+        return false unless run_conditional_check(options[:if])
+        return false unless run_conditional_check(options[:unless], matching: false)
 
         true
       end
@@ -823,7 +793,7 @@ module ActiveVersion
       # Use active_audits for filtered results
       def audits
         # Use class_name from options if provided (for dynamically created classes)
-        auditable_type = audited_options[:class_name] || self.class.polymorphic_name
+        auditable_type = active_version_auditable_type
         if auditable_type.nil?
           raise ConfigurationError, "Cannot determine class name for dynamically created class. Please specify class_name option in has_audits (e.g., has_audits as: PostAudit, class_name: 'Post')"
         end
@@ -848,6 +818,10 @@ module ActiveVersion
         audit_klass.where({"#{auditable_column}_type" => auditable_type}.merge(active_version_audit_identity_map))
       end
 
+      def active_version_auditable_type
+        current_audited_options[:class_name]&.dup || self.class.polymorphic_name
+      end
+
       def active_version_auditable_id_value
         values = active_version_audit_identity_values
         return values.values.first if values.is_a?(Hash) && values.size == 1
@@ -857,27 +831,22 @@ module ActiveVersion
       end
 
       def active_version_audit_identity_columns
-        auditable_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :auditable).to_s
-        configured = self.class.audited_options && self.class.audited_options[:identity_columns]
-        Array(configured.presence || "#{auditable_column}_id").map(&:to_s)
+        configured = audited_options[:identity_columns]
+        return Array(configured).map(&:to_s) if configured.present?
+
+        auditable_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :auditable)
+        ["#{auditable_column}_id"]
       end
 
       def active_version_audit_identity_map
         columns = active_version_audit_identity_columns
         values = active_version_audit_identity_values
 
-        case values
-        when Hash
-          values.transform_keys(&:to_s).slice(*columns)
-        when Array
-          columns.zip(values).to_h
-        else
-          {columns.first => values}
-        end
+        ActiveVersion::Identity.resolve(columns, values)
       end
 
       def active_version_audit_identity_values
-        resolver = self.class.audited_options && self.class.audited_options[:identity_resolver]
+        resolver = current_audited_options[:identity_resolver]
         return default_audit_identity_values if resolver.nil?
 
         case resolver

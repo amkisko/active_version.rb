@@ -75,6 +75,18 @@ RSpec.describe ActiveVersion::Audits::SQLBuilder do
         expect(sql).to be_a(String)
       end
 
+      it "reads version maxima together and preserves order for repeated identities" do
+        @post2.update!(title: "changed")
+        reads = 0
+        listener = ->(*args) { reads += 1 if args.last.fetch(:sql).start_with?("SELECT") }
+        ActiveSupport::Notifications.subscribed(listener, "sql.active_record") do
+          PostAudit.batch_insert([@post2, @post1, @post2], force: true)
+        end
+        expect(reads).to eq(DatabaseHelper.postgres_adapter? ? 2 : 1)
+        expect(@post1.audits.order(:version).pluck(:version)).to eq([1, 2])
+        expect(@post2.audits.order(:version).pluck(:version)).to eq([1, 2, 3, 4])
+      end
+
       it "increments version per auditable within the same batch" do
         sql = PostAudit.batch_insert_sql([@post1, @post1], force: true)
         PostAudit.connection.execute(sql)
@@ -223,6 +235,14 @@ RSpec.describe ActiveVersion::Audits::SQLBuilder do
   describe "PostAudit.batch_insert" do
     it "defines batch_insert class method" do
       expect(PostAudit).to respond_to(:batch_insert)
+    end
+
+    it "runs a block once even when no audits are captured" do
+      expect {
+        PostAudit.batch_insert do
+          Post.without_auditing { Post.create!(title: "silent") }
+        end
+      }.to change(Post, :count).by(1)
     end
 
     it "captures block writes and inserts once per create" do

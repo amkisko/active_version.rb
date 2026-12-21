@@ -1,5 +1,6 @@
 require "spec_helper"
 require "support/database"
+require "support/models"
 require "support/integration_helpers"
 
 RSpec.describe "ActiveVersion configurable identity strategy", type: :integration do
@@ -16,6 +17,31 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
   before do
     cleanup_test_data
     reset_active_version_context
+  end
+
+  it "keeps an incomplete audit lookup from matching other records" do
+    first = Post.create!(title: "one")
+    second = Post.create!(title: "two")
+    expect(PostAudit.auditable_finder(first.id, "Post").pluck(:id)).to eq(first.audits.ids)
+    expect(PostAudit.auditable_finder({}, "Post")).to be_empty
+    expect(PostAudit.auditable_finder({auditable_id: [first.id, second.id]}, "Post")).to be_empty
+  end
+
+  it "rejects a partial composite identity before querying history" do
+    post = Post.create!(title: "one")
+    Post.with_audited_options(identity_columns: [:auditable_id, :user_id], identity_resolver: -> { {auditable_id: id} }) do
+      expect { post.audits.load }.to raise_error(ActiveVersion::ConfigurationError)
+    end
+  end
+
+  it "rejects a resolver that supplies no foreign key" do
+    model = Class.new(Post) do
+      self.revision_options = {identity_resolver: -> { {} }}
+      self.translation_options = {identity_resolver: -> { {} }}
+    end
+    post = model.new
+    expect { ActiveVersion::Query.revisions(post) }.to raise_error(ActiveVersion::ConfigurationError)
+    expect { ActiveVersion::Query.translations(post) }.to raise_error(ActiveVersion::ConfigurationError)
   end
 
   it "supports custom revision foreign key column and value resolver" do
@@ -67,26 +93,50 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
     conn.drop_table(:custom_source_posts, if_exists: true) if conn.data_source_exists?(:custom_source_posts)
   end
 
-  it "supports custom translation foreign key column name" do
+  [PostRevision, PostTranslation].each do |destination|
+    it "checks uniqueness once after repeated #{destination} setup" do
+      post = Post.create!(title: "source")
+      3.times { destination.setup_associations(force: true) }
+      row = if destination == PostRevision
+        post.revisions.build(version: 1)
+      else
+        post.translations.build(locale: "fi")
+      end
+      reads = 0
+      listener = lambda do |*args|
+        sql = args.last[:sql]
+        reads += 1 if sql.start_with?("SELECT") && sql.include?(destination.table_name)
+      end
+      ActiveSupport::Notifications.subscribed(listener, "sql.active_record") { expect(row).to be_valid }
+      expect(reads).to eq(1)
+      row.save!
+      expect(row.dup).not_to be_valid
+    end
+  end
+
+  it "supports destination-owned translation keys and locale columns" do
     conn = ActiveRecord::Base.connection
     conn.create_table :custom_locale_posts, force: true do |t|
+      t.integer :external_id
       t.string :title
       t.timestamps
     end
 
     conn.create_table :custom_locale_post_translations, force: true do |t|
       t.integer :record_uuid, null: false
-      t.string :locale, null: false
+      t.string :language, null: false
       t.string :title
       t.timestamps
     end
-    conn.add_index :custom_locale_post_translations, [:record_uuid, :locale], unique: true
+    conn.add_index :custom_locale_post_translations, [:record_uuid, :language], unique: true
 
     translation_class = Class.new(ApplicationRecord) do
+      def self.name = "CustomLocalePostTranslation"
       self.table_name = "custom_locale_post_translations"
       include ActiveVersion::Translations::TranslationRecord
 
-      def self.name = "CustomLocalePostTranslation"
+      configure_translation locale_column: :language, identity_resolver: :external_id
+      validates :title, exclusion: {in: ["invalid"]}
     end
     Object.const_set(:CustomLocalePostTranslation, translation_class)
 
@@ -101,12 +151,31 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
     Object.const_set(:CustomLocalePost, post_class)
     CustomLocalePostTranslation.setup_associations if CustomLocalePostTranslation.respond_to?(:setup_associations)
 
-    post = CustomLocalePost.create!(title: "hello")
-    translation = post.translations.create!(locale: "fi", title: "hei")
+    CustomLocalePost.translated_scopes :title
+    expect { CustomLocalePost.create!(title: "invalid", external_id: 43) }.to raise_error(ActiveRecord::RecordInvalid)
+    expect(CustomLocalePost.count).to eq(0)
+    events = []
+    listener = ->(name, *args) { events << [name, args.last.fetch(:locale)] }
+    ActiveSupport::Notifications.subscribed(listener, /translation_(created|updated|destroyed)\.active_version/) do
+      post = CustomLocalePost.create!(title: "hello", external_id: 42)
+      expect(post.translations.pluck(:record_uuid, :language, :title)).to eq([[42, "en", "hello"]])
+      translation = post.translations.create!(language: "fi", title: "hei")
 
-    expect(translation.record_uuid).to eq(post.id)
-    expect(CustomLocalePostTranslation.source_foreign_key).to eq("record_uuid")
-    expect(ActiveVersion::Query.translations(post, locale: "fi").count).to eq(1)
+      expect(translation.record_uuid).to eq(42)
+      expect(post.translation(locale: :fi)).to eq(translation)
+      expect(post.translate(:title, locale: :fi)).to eq("hei")
+      expect(CustomLocalePost.for_translated_title("hei", locale: :fi)).to eq([post])
+      expect(CustomLocalePostTranslation.source_foreign_key).to eq("record_uuid")
+      expect(ActiveVersion::Query.translations(post, locale: "fi").count).to eq(1)
+      translation.update!(title: "moi")
+      translation.destroy!
+    end
+    expect(events).to eq([
+      ["translation_created.active_version", "en"],
+      ["translation_created.active_version", "fi"],
+      ["translation_updated.active_version", "fi"],
+      ["translation_destroyed.active_version", "fi"]
+    ])
   ensure
     Object.send(:remove_const, "CustomLocalePost") if Object.const_defined?("CustomLocalePost")
     Object.send(:remove_const, "CustomLocalePostTranslation") if Object.const_defined?("CustomLocalePostTranslation")
@@ -157,6 +226,21 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
     latest = post.audits.order(version: :desc).first
     expect(latest.auditable_id).to eq("audit-ext-1")
     expect(ActiveVersion::Query.audits(post).count).to eq(2)
+
+    peer = CustomTracePost.create!(external_id: post.id.to_s, title: "peer")
+    sources = []
+    listener = ->(*args) { sources << args.last[:auditable] }
+    ActiveSupport::Notifications.subscribed(listener, "audit.active_version") { peer.update!(title: "updated") }
+    expect(sources).to eq([peer])
+    event = peer.audits.ascending.last
+    expect(event.revision).to have_attributes(title: "updated", external_id: peer.external_id)
+    expect(event.auditable).to eq(peer)
+
+    CustomTracePost.with_audited_options(identity_resolver: ->(record) { record.external_id }) do
+      ActiveSupport::Notifications.subscribed(listener, "audit.active_version") { peer.update!(title: "opaque") }
+    end
+    expect(sources.last).to be_nil
+    expect(sources.size).to eq(2)
   ensure
     Object.send(:remove_const, "CustomTracePost") if Object.const_defined?("CustomTracePost")
     Object.send(:remove_const, "CustomTracePostAudit") if Object.const_defined?("CustomTracePostAudit")
@@ -181,10 +265,11 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
     conn.add_index :string_key_post_revisions, [:record_uuid, :version], unique: true
 
     revision_class = Class.new(ApplicationRecord) do
+      def self.name = "StringKeyPostRevision"
       self.table_name = "string_key_post_revisions"
       include ActiveVersion::Revisions::RevisionRecord
 
-      def self.name = "StringKeyPostRevision"
+      configure_revision identity_resolver: "external_id"
     end
     Object.const_set(:StringKeyPostRevision, revision_class)
 
@@ -194,10 +279,16 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
 
       def self.name = "StringKeyPost"
 
-      has_revisions as: StringKeyPostRevision, foreign_key: :record_uuid, identity_resolver: "external_id"
+      has_revisions as: StringKeyPostRevision, foreign_key: :record_uuid
     end
     Object.const_set(:StringKeyPost, post_class)
     StringKeyPostRevision.setup_associations(force: true) if StringKeyPostRevision.respond_to?(:setup_associations)
+
+    post = StringKeyPost.create!(external_id: "key", title: "before")
+    post.update!(title: "after")
+    expect(ActiveVersion::Query.revisions(post).pluck(:record_uuid, :title)).to eq([["key", "before"]])
+    expect(post.undo!).to be(true)
+    expect(post.title).to eq("before")
 
     expect(StringKeyPost.reflect_on_association(:revisions).options[:primary_key]).to eq("external_id")
     expect(StringKeyPostRevision.reflect_on_association(:string_key_post).options[:primary_key]).to eq("external_id")
@@ -243,6 +334,13 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
     end
     Object.const_set(:StringLocalePost, post_class)
     StringLocalePostTranslation.setup_associations(force: true) if StringLocalePostTranslation.respond_to?(:setup_associations)
+
+    StringLocalePost.translated_scopes :title
+    first = StringLocalePost.create!(external_id: "2", title: "owner")
+    peer = StringLocalePost.create!(external_id: "1", title: "peer")
+    first.translations.create!(locale: "fi", title: "match")
+    expect(StringLocalePost.for_translated_title("match", locale: :fi).to_a).to eq([first])
+    expect(StringLocalePost.where(id: peer.id).for_translated_title("match", locale: :fi)).to be_empty
 
     expect(StringLocalePost.reflect_on_association(:translations).options[:primary_key]).to eq("external_id")
     expect(StringLocalePostTranslation.reflect_on_association(:string_locale_post).options[:primary_key]).to eq("external_id")
@@ -338,11 +436,19 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
     CompositeIdentityPostTranslation.setup_associations(force: true) if CompositeIdentityPostTranslation.respond_to?(:setup_associations)
     CompositeIdentityPostAudit.setup_associations if CompositeIdentityPostAudit.respond_to?(:setup_associations)
 
+    peers = [[8, "post-7"], [7, "post-8"]].map do |tenant, external|
+      CompositeIdentityPost.create!(tenant_id: tenant, external_id: external, title: "other")
+    end
+    unchanged = peers.map { |peer| peer.audits.map(&:attributes) }
     post = CompositeIdentityPost.create!(tenant_id: 7, external_id: "post-7", title: "v1")
     post.update!(title: "v2")
     post.translations.create!(tenant_id: 7, external_id: "post-7", locale: "fi", title: "Moi")
 
     expect(post.revisions.count).to be >= 1
+    CompositeIdentityPost.translated_scopes :title
+    matching = CompositeIdentityPost.for_translated_title("Moi", locale: :fi)
+    peers.first.translations.create!(locale: "fi", title: "Moi")
+    expect(matching.to_a).to contain_exactly(post, peers.first)
     expect(post.translations.count).to eq(2)
     expect(post.audits.count).to be >= 2
     expect(post.audits.last.auditable_tenant_id).to eq(7)
@@ -351,6 +457,7 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
     expect(ActiveVersion::Query.revisions(post).count).to eq(post.revisions.count)
     expect(ActiveVersion::Query.translations(post, locale: "fi").count).to eq(1)
     expect(ActiveVersion::Query.audits(post).count).to eq(post.audits.count)
+    expect(CompositeIdentityPostAudit.auditable_finder(7, "CompositeIdentityPost", [:auditable_tenant_id])).to be_empty
 
     expect(
       CompositeIdentityPostAudit.auditable_finder(
@@ -366,6 +473,15 @@ RSpec.describe "ActiveVersion configurable identity strategy", type: :integratio
         %w[auditable_tenant_id auditable_external_id]
       ).count
     ).to eq(post.audits.count)
+    CompositeIdentityPost.with_audited_options(max_audits: 1) { post.update!(title: "v3") }
+    expect(post.active_audits.map(&:version)).to eq([3])
+    expect(peers.map { |peer| peer.audits.map(&:attributes) }).to eq(unchanged)
+
+    peers.each(&:create_snapshot!)
+    post.undo!
+    post.reload.update!(title: "branch")
+    expect(post.revisions.order(:version).pluck(:title)).to eq(%w[v1 v2])
+    expect(peers.map { |peer| peer.revisions.pluck(:title) }).to eq([["other"], ["other"]])
   ensure
     Object.send(:remove_const, "CompositeIdentityPost") if Object.const_defined?("CompositeIdentityPost")
     Object.send(:remove_const, "CompositeIdentityPostAudit") if Object.const_defined?("CompositeIdentityPostAudit")

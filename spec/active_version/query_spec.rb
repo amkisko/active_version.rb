@@ -28,12 +28,16 @@ RSpec.describe ActiveVersion::Query do
       expect(result.first).to be_a(PostAudit)
     end
 
-    it "returns relation results without internal shard materialization" do
-      post = Post.create!(title: "Hello")
-
-      result = described_class.audits(post)
-      expect(result).to be_a(ActiveRecord::Relation)
-      expect(result.first).to be_a(PostAudit)
+    it "finds the same history through the configured audit type" do
+      Post.with_audited_options(class_name: "ArchivedPost") do
+        post = Post.create!(title: "first")
+        post.title = "second"
+        PostAudit.connection.execute(post.audit_sql)
+        post.title = "third"
+        PostAudit.batch_insert([post])
+        expect(described_class.audits(post).order(:version).pluck(:auditable_type, :version))
+          .to eq([["ArchivedPost", 1], ["ArchivedPost", 2], ["ArchivedPost", 3]])
+      end
     end
 
     it "returns an empty relation when audit_class is absent" do
@@ -130,6 +134,21 @@ RSpec.describe ActiveVersion::Query do
       result = described_class.translations(post, locale: "fi")
       expect(result).to be_a(ActiveRecord::Relation)
       expect(result.first).to be_a(PostTranslation)
+    end
+
+    it "uses a changed locale mapping on the next query" do
+      model = Class.new(ApplicationRecord) do
+        self.table_name = "posts"
+        def self.name = "RemappedPost"
+        def self.translation_class = PostTranslation
+      end
+      post = model.create!(title: "source")
+      translation = PostTranslation.create!(post_id: post.id, locale: "fi", title: "title")
+      mapper = ActiveVersion.column_mapper
+      mapper.register(model, :translations, :locale, :locale)
+      expect(described_class.translations(post, locale: "fi").first).to eq(translation)
+      mapper.register(model, :translations, :locale, :title)
+      expect(described_class.translations(post, locale: "title").first).to eq(translation)
     end
 
     it "returns an empty relation when translation_class is absent" do

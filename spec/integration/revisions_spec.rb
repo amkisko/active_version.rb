@@ -138,6 +138,99 @@ RSpec.describe "ActiveVersion Revisions Integration", type: :integration do
     end
   end
 
+  describe "revision branch history" do
+    def source_with_history
+      post = Post.create!(title: "A")
+      %w[B C].each { |title| post.update!(title: title) }
+      post
+    end
+
+    def check_branch(post, live, pointer, snapshots)
+      expect(post.reload.title).to eq(live)
+      expect(post.current_version).to eq(pointer)
+      expect(post.revisions.order(:version).pluck(:version, :title)).to eq(
+        snapshots.each_with_index.map { |title, index| [index + 1, title] }
+      )
+    end
+
+    it "appends at the tip and keeps the previous branch through the next edit" do
+      post = source_with_history
+      post.undo!(append: true)
+      check_branch(post, "B", 4, %w[A B C B])
+      post.update!(title: "D")
+      expect(post.revisions.order(:version).pluck(:title)).to eq(%w[A B C B])
+      expect(post.redo!).to be(false)
+    end
+
+    it "appends above the redo branch even after a previous undo" do
+      post = source_with_history
+      post.undo!
+      post.undo!(append: true)
+      check_branch(post, "A", 4, %w[A B C A])
+    end
+
+    it "keeps the cursor local to the object and drops only the redo branch on edit" do
+      post = source_with_history
+      post.undo!
+      check_branch(post, "B", 2, %w[A B C])
+      expect(Post.find(post.id).current_version).to eq(3)
+      post.update!(title: "D")
+      check_branch(post, "D", 2, %w[A B])
+      expect(post.redo!).to be(false)
+    end
+
+    it "restores the original cursor when a sequence of moves rolls back" do
+      post = source_with_history
+      Post.transaction do
+        2.times { post.undo! }
+        raise ActiveRecord::Rollback
+      end
+      check_branch(post, "C", 2, %w[A B])
+      expect(post.undo!).to be(true)
+      check_branch(post, "B", 2, %w[A B C])
+    end
+
+    it "leaves no extra snapshots when restoring the source fails" do
+      post = source_with_history
+      post.singleton_class.validate { errors.add(:title, "cannot restore") if title == "B" }
+      expect { post.undo!(append: true) }.to raise_error(ActiveRecord::RecordInvalid)
+      check_branch(post, "C", 2, %w[A B])
+    end
+
+    it "refuses undo when a suppressed write error prevents the redo snapshot" do
+      post = source_with_history
+      original = ActiveVersion.config.revision_error_behavior
+      ActiveVersion.config.revision_error_behavior = :silent
+      allow(post.revisions).to receive(:create!).and_raise(ActiveRecord::RecordInvalid.new(PostRevision.new))
+      expect(post.undo!).to be(false)
+      check_branch(post, "C", 2, %w[A B])
+    ensure
+      ActiveVersion.config.revision_error_behavior = original
+    end
+
+    it "keeps redo available when the source is saved without changes" do
+      post = source_with_history
+      post.undo!
+      post.update!(title: "B")
+      expect(post.redo!).to be(true)
+      check_branch(post, "C", 3, %w[A B C])
+    end
+
+    it "restores redo after an edit rolls back to a savepoint" do
+      post = source_with_history
+      Post.transaction do
+        post.undo!
+        Post.transaction(requires_new: true) do
+          post.update!(title: "D")
+          raise ActiveRecord::Rollback
+        end
+        check_branch(post, "B", 2, %w[A B C])
+        expect(post.redo!).to be(true)
+      end
+      check_branch(post, "C", 3, %w[A B C])
+    end
+  end
+
   describe "complex undo/redo lifecycle flow" do
     it "handles create/update/undo/redo/destroy sequence deterministically" do
       post = Post.create!(title: "v1")

@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 module ActiveVersion
   module Revisions
     module HasRevisions
@@ -5,37 +7,53 @@ module ActiveVersion
       module RevisionManipulation
         extend ActiveSupport::Concern
 
+        # Adjacent moves and savepoint rollbacks share the already selected suffix.
+        Cursor = Struct.new(:row, :following) do
+          def version = row.first
+
+          def rows
+            result = []
+            node = self
+            while node
+              result << node.row
+              node = node.following
+            end
+            result
+          end
+        end
+        private_constant :Cursor
+
         # Create snapshot for this record
         def create_snapshot!(opts = {})
+          if persisted? && !@active_version_history_before
+            Identity.check_key!(self)
+            if self.class.revision_identity_resolver
+              return with_revision_selection { write_snapshot!(opts) }
+            end
+          end
+          write_snapshot!(opts)
+        end
+
+        def write_snapshot!(opts)
           timestamp = opts[:timestamp] || Time.current
           only_attrs = opts[:only]
           except_attrs = opts[:except]
           use_old_values = opts.fetch(:use_old_values, false)
           version_column = revision_version_column
-          batch_state = ActiveVersion.store_get(:active_version_revision_batch_state)
-          batch_capture_active = batch_state.is_a?(Hash) && batch_state[:target_revision_class] == self.class.revision_class
+          capture = revision_capture
+          identity = active_version_revision_identity_map
 
           # Check debounce time - merge with previous revision if within window
           debounce_time = opts[:debounce_time] || ActiveVersion.config.debounce_time
-          if !batch_capture_active && debounce_time
-            last_for_merge = last_revision_for_debounce_merge(debounce_time, timestamp)
+          if !capture && debounce_time
+            last_for_merge = last_revision_for_debounce_merge(debounce_time, timestamp, identity)
             if last_for_merge
               merge_with_previous_revision!(timestamp, only_attrs, except_attrs, use_old_values, last_revision: last_for_merge)
-              version_column = revision_version_column
-              return revisions_scope.order(version_column => :desc).first
+              return last_for_merge.reload
             end
           end
 
-          new_version = if batch_capture_active
-            identity_key = active_version_revision_identity_map.transform_keys(&:to_s).sort.to_h
-            tracker = batch_state[:version_tracker] || {}
-            current = tracker[identity_key] || current_version
-            tracker[identity_key] = current + 1
-            batch_state[:version_tracker] = tracker
-            current + 1
-          else
-            current_version + 1
-          end
+          new_version = (capture&.versions&.[](identity) || stored_revision_version(identity)) + 1
 
           # Refresh only columns with default functions (query optimization).
           # Never overwrite attributes the caller is about to save.
@@ -64,44 +82,16 @@ module ActiveVersion
 
           # Capture base values for the snapshot.
           # For before_update callbacks, prefer persisted values to capture old state.
-          base_attrs = snapshot_base_attributes(use_old_values)
-
-          # Filter by only/except if specified
-          snapshot_attrs = if only_attrs
-            base_attrs.slice(*only_attrs.map(&:to_s))
-          elsif except_attrs
-            base_attrs.except(*except_attrs.map(&:to_s))
+          stored = @active_version_history_before if use_old_values
+          if stored && !only_attrs && !except_attrs && revision_payload_columns.all? { |key| stored.key?(key) }
+            base_attrs = stored
           else
-            base_attrs
+            base_attrs = snapshot_base_attributes(use_old_values)
+            base_attrs.merge!(stored) if stored
           end
 
-          # Replace changed attributes with their old values for callback-driven snapshots.
-          if use_old_values
-            changes_for_snapshot = if respond_to?(:changes_to_save) && changes_to_save.present?
-              changes_to_save
-            else
-              changes
-            end
-            if changes_for_snapshot.present?
-              changes_for_snapshot.each do |attr, values|
-                attr_name = attr.to_s
-                next unless snapshot_attrs.key?(attr_name)
-                next if deleted_column?(attr_name)
+          snapshot_attrs = revision_payload(base_attrs, only_attrs, except_attrs, snapshot: true)
 
-                old_value = values.is_a?(Array) ? values[0] : nil
-                old_value ||= attribute_was(attr_name) if respond_to?(:attribute_was)
-                old_value ||= attribute_in_database(attr_name) if respond_to?(:attribute_in_database)
-
-                snapshot_attrs[attr_name] = old_value unless old_value.nil?
-              end
-            end
-          end
-
-          # Filter out deleted columns
-          snapshot_attrs.delete_if { |k, _v| deleted_column?(k) }
-          snapshot_attrs.slice!(*revision_payload_columns)
-
-          # version_column is already a symbol from column_mapper
           version_column_sym = version_column.is_a?(Symbol) ? version_column : version_column.to_sym
 
           # Build revision with explicit foreign key to ensure it's set
@@ -110,22 +100,21 @@ module ActiveVersion
             :created_at => timestamp,
             :updated_at => timestamp
           }
-          revision_attrs.merge!(active_version_revision_identity_map.transform_keys(&:to_sym))
+          identity.each { |key, value| revision_attrs[key.to_sym] = value }
           # Merge snapshot attributes (convert all keys to symbols for ActiveRecord)
           snapshot_attrs.each do |k, v|
             key_sym = k.is_a?(Symbol) ? k : k.to_sym
             revision_attrs[key_sym] = v
           end
 
-          if batch_capture_active
-            batch_state[:values] << revision_attrs
-            ActiveVersion.store_set(:active_version_revision_batch_state, batch_state)
+          if capture
+            capture.append(self.class.current_transaction, identity, new_version, revision_attrs.stringify_keys)
             pseudo = self.class.revision_class.new(revision_attrs)
             pseudo.define_singleton_method(:persisted?) { true }
             pseudo
           else
             begin
-              revision = create_revision_record_with_version_retry!(revision_attrs, version_column_sym)
+              revision = create_revision_record_with_version_retry!(revision_attrs, version_column_sym, identity)
             rescue ActiveRecord::RecordInvalid => error
               revision = handle_revision_errors(
                 error,
@@ -156,25 +145,15 @@ module ActiveVersion
           end
         end
 
+        private :write_snapshot!
+
         # Revert to a specific version (creates new revision)
         def revert_to(version:)
           from_version = current_version
           target_revision_record = revisions_scope.at_version(version).first
           return false unless target_revision_record
 
-          # Get attributes from revision record (excluding metadata)
-          version_column = revision_version_column.to_s
-          foreign_keys = revision_identity_columns
-
-          attrs = target_revision_record.attributes.except(
-            *source_primary_key_columns,
-            "created_at",
-            "updated_at",
-            *foreign_keys,
-            version_column
-          )
-
-          update!(attrs)
+          update!(revision_payload(target_revision_record.attributes))
           ActiveVersion::Instrumentation.instrument_revision_reverted(
             self,
             from_version: from_version,
@@ -184,135 +163,88 @@ module ActiveVersion
           true
         end
 
-        # Restore record to the previous version (second-to-last revision, or latest if only one)
+        def revision_capture
+          ActiveVersion.store_get(:active_version_revision_batch_state)&.[](self.class.revision_class)
+        end
+
+        def ensure_stored_revisions!
+          raise ConfigurationError, "Navigate revisions outside batch capture" if revision_capture
+        end
+        private :revision_capture, :ensure_stored_revisions!
+
         def undo!(append: false)
-          return false unless revisions_scope.exists?
-
-          version_column = revision_version_column
-          ensure_undo_redo_head_snapshot!(version_column)
-          previous = revisions_scope.where("#{version_column} < ?", current_version).order(version_column => :desc).first
-          return false unless previous
-
-          prev_version = previous.respond_to?(version_column) ? previous.public_send(version_column) : previous[version_column]
-          switch_to!(prev_version, append: append)
-        end
-
-        # Restore record to the future version (if undo was applied)
-        def redo!
-          return false unless instance_variable_defined?(:@active_version_pointer)
-
-          version_column = revision_version_column
-          next_rev = revisions_scope.where("#{version_column} > ?", current_version).order(version_column => :asc).first
-          return false unless next_rev
-
-          next_version = next_rev.respond_to?(version_column) ? next_rev.public_send(version_column) : next_rev[version_column]
-          switch_to!(next_version)
-        end
-
-        # Restore record to the specified version
-        def switch_to!(version, append: false)
-          from_version = current_version
-          revision = at_version(version)
-          return false unless revision
-          version_column = revision_version_column
-
-          if append && version < current_version
-            # Create new version with old data instead of reverting
-            # This creates a new revision with the target version's data
-            target_revision = revisions_scope.where("#{version_column} = ?", version).first
-            return false unless target_revision
-
-            foreign_keys = revision_identity_columns
-            attrs = target_revision.attributes.except(
-              *source_primary_key_columns,
-              "created_at",
-              "updated_at",
-              *foreign_keys,
-              version_column.to_s
-            )
-
-            # Filter out deleted columns
-            attrs.delete_if { |k, _v| deleted_column?(k) }
-            attrs.slice!(*revision_payload_columns)
-
-            # Apply the old attributes to the record first (this will be the "old" state for the new revision)
-            # Then update to create a new revision that stores the current state (v3) as old, and has v2 as new
-            # Actually, we want the new revision to have v2's data, so we need to set the record to v2 first
-            # Then when we update, it will create a revision with v3 (current) as old and v2 as new
-            # But that's not what we want either...
-
-            # The correct approach: Set record to target state, then create snapshot manually with those attributes
-            # But create_snapshot! captures the OLD state before changes...
-
-            # Create revision directly with target attributes, then update record
-            version_column_sym = version_column.is_a?(Symbol) ? version_column : version_column.to_sym
-            new_version = current_version + 1
-
-            revision_attrs = {
-              version_column_sym => new_version,
-              :created_at => Time.current
-            }
-            revision_attrs.merge!(active_version_revision_identity_map.transform_keys(&:to_sym))
-            # Add the target version's attributes
-            attrs.each do |k, v|
-              key_sym = k.is_a?(Symbol) ? k : k.to_sym
-              revision_attrs[key_sym] = v
+          ensure_stored_revisions!
+          with_revision_selection(check_head: !@active_version_pointer) do
+            # Keep the live value available for redo, even on the first undo.
+            unless @active_version_pointer
+              next false unless revisions_scope.exists?
+              head = create_snapshot!(use_old_values: false, debounce_time: -1)
+              next false unless head
             end
-
-            # Create the revision using the association (it will set foreign_key automatically)
-            revision = create_revision_record_with_version_retry!(revision_attrs, version_column_sym)
-            # Ensure it was created and persisted
-            raise "Failed to create revision" unless revision.persisted?
-            # Reload the post to clear all caches and see the new revision
-            reload if persisted?
-            # Now update the record to match the target version's state.
-            # This won't create another revision because we're in without_revisions.
-          else
-            # To get the state AT version N, use the revision record at version N
-            # Revision N stores the state BEFORE version N+1, which is the state AT version N
-            revision_record = revisions_scope.where("#{version_column} = ?", version).first
-
-            if revision_record
-              # Use the revision record which has the state at version N
-              foreign_keys = revision_identity_columns
-              attrs = revision_record.attributes.except(
-                *source_primary_key_columns,
-                "created_at",
-                "updated_at",
-                *foreign_keys,
-                version_column.to_s
-              )
-            elsif version == current_version
-              # Version N is the current version, use current attributes
-              attrs = attributes.except(*source_primary_key_columns, "created_at", "updated_at")
-            else
-              # Fallback: use the revision object from at_version
-              foreign_keys = revision_identity_columns
-              attrs = revision.attributes.except(
-                *source_primary_key_columns,
-                "created_at",
-                "updated_at",
-                *foreign_keys,
-                version_column.to_s
-              )
-            end
-
-            # Filter out deleted columns
-            attrs.delete_if { |k, _v| deleted_column?(k) }
-            attrs.slice!(*revision_payload_columns)
-
+            column = revision_version_column
+            position = head ? head[column] : current_version
+            previous = revisions_scope.where(column => ...position).order(column => :desc).take
+            previous ? restore_revision!(previous, append: append, column: column, step: :undo, from_version: position) : false
           end
+        end
+
+        def redo!
+          ensure_stored_revisions!
+          return false unless @active_version_pointer&.following
+
+          with_revision_selection do
+            column = revision_version_column
+            following = revisions_scope.find_by(column => @active_version_pointer.following.version)
+            following ? restore_revision!(following, append: false, column: column, step: :redo) : false
+          end
+        end
+
+        def switch_to!(version, append: false)
+          ensure_stored_revisions!
+          with_revision_selection do
+            revision = revisions_scope.find_by(revision_version_column => version)
+            revision ? restore_revision!(revision, append: append) : false
+          end
+        end
+
+        def with_revision_selection(check_head: false, &block)
+          return false unless persisted?
+
+          self.class.transaction(requires_new: true) do
+            lock_revision_source!(check_head: check_head)
+            self.class.revision_class.uncached(&block)
+          end
+        end
+        private :with_revision_selection
+
+        def restore_revision!(revision, append:, column: revision_version_column, step: nil, from_version: current_version)
+          version = revision[column]
+          attrs = {}
+          revision_payload_columns.each do |name|
+            attrs[name] = revision[name] if has_attribute?(name) && revision.has_attribute?(name)
+          end
+          if append && version < from_version
+            # The cursor may be behind a still-reachable redo branch.
+            identity = active_version_revision_identity_map
+            number = stored_revision_version(identity) + 1
+            snapshot = attrs.merge(identity).symbolize_keys
+            snapshot[column.to_sym] = number
+            snapshot[:created_at] = Time.current
+            revision = create_revision_record_with_version_retry!(snapshot, column.to_sym, identity)
+            version = revision[column]
+            step = nil
+          end
+
+          cursor = revision_cursor(revision, version, step)
           assign_attributes(attrs)
           self.class.without_revisions { save! }
-          instance_variable_set(:@active_version_pointer, version)
+          move_revision_pointer(cursor)
           ActiveVersion::Instrumentation.instrument_revision_switch_applied(
-            self,
-            from_version: from_version,
-            to_version: version,
-            append: append
+            self, from_version: from_version, to_version: version, append: append
           )
           true
         end
+        private :restore_revision!
 
         # Get diff from specific time or version
         def diff_from(time: nil, version: nil)
@@ -328,12 +260,7 @@ module ActiveVersion
           from_version ||= revisions_scope.order(version_column => :asc).first
           return {"id" => id, "changes" => {}} unless from_version
 
-          from_version_number = from_version.respond_to?(version_column) ? from_version.public_send(version_column) : from_version[version_column]
-          base = changes_to(version: from_version_number)
-          current_attrs = attributes.except(*source_primary_key_columns, "created_at", "updated_at")
-          current = base.merge(current_attrs)
-
-          build_diff(base, current)
+          build_diff(revision_payload(from_version.attributes), revision_payload(attributes))
         end
 
         def deleted_column?(column)
@@ -363,11 +290,11 @@ module ActiveVersion
         end
 
         # Latest revision row if +timestamp+ falls within +debounce_time+ seconds after that revision; one query.
-        def last_revision_for_debounce_merge(debounce_time, timestamp)
+        def last_revision_for_debounce_merge(debounce_time, timestamp, identity = active_version_revision_identity_map)
           return nil unless debounce_time
 
           version_column = ActiveVersion.column_mapper.column_for(self.class, :revisions, :version)
-          last_revision = revisions_scope.order(version_column => :desc).first
+          last_revision = revisions_scope(identity).order(version_column => :desc).first
           return nil unless last_revision
 
           time_diff = timestamp.to_f - last_revision.created_at.to_f
@@ -390,60 +317,15 @@ module ActiveVersion
             return
           end
 
-          # Update last revision with current attributes (filtered by only/except)
-          base_attrs = snapshot_base_attributes(use_old_values)
-
-          snapshot_attrs = if only_attrs
-            base_attrs.slice(*only_attrs.map(&:to_s))
-          elsif except_attrs
-            base_attrs.except(*except_attrs.map(&:to_s))
-          else
-            base_attrs
-          end
-
-          # Replace changed attributes with their old values
-          if use_old_values
-            changes_for_snapshot = if respond_to?(:changes_to_save) && changes_to_save.present?
-              changes_to_save
-            else
-              changes
-            end
-            if changes_for_snapshot.present?
-              changes_for_snapshot.each do |attr, values|
-                attr_name = attr.to_s
-                next unless snapshot_attrs.key?(attr_name)
-                next if deleted_column?(attr_name)
-
-                old_value = values.is_a?(Array) ? values[0] : nil
-                old_value ||= attribute_was(attr_name) if respond_to?(:attribute_was)
-                old_value ||= attribute_in_database(attr_name) if respond_to?(:attribute_in_database)
-                snapshot_attrs[attr_name] = old_value unless old_value.nil?
-              end
-            end
-          end
-
-          # Filter out deleted columns
-          snapshot_attrs.delete_if { |k, _v| deleted_column?(k) }
-          snapshot_attrs.slice!(*revision_payload_columns)
-
-          # When using except, we need to preserve excluded attributes from the existing revision
-          except_attrs&.each do |attr|
-            attr_str = attr.to_s
-            if last_revision.has_attribute?(attr_str) && !snapshot_attrs.key?(attr_str)
-              existing_value = last_revision.read_attribute(attr_str)
-              snapshot_attrs[attr_str] = existing_value unless existing_value.nil?
-            end
-          end
-
-          # Update last revision without triggering readonly protection (string keys for update_all)
-          update_hash = snapshot_attrs.transform_keys(&:to_s).merge("updated_at" => timestamp)
+          update_hash = revision_payload(attributes, only_attrs, except_attrs)
+          update_hash["updated_at"] = timestamp
           last_revision.class.where(id: last_revision.id).update_all(update_hash)
           revisions.reset
         end
 
         # One retry on unique (version) collision. Each insert uses a savepoint so
         # PostgreSQL can continue the outer update/lock transaction after a unique violation.
-        def create_revision_record_with_version_retry!(revision_attrs, version_column_sym)
+        def create_revision_record_with_version_retry!(revision_attrs, version_column_sym, identity)
           attempt = 0
           begin
             attempt += 1
@@ -454,7 +336,7 @@ module ActiveVersion
             raise error unless ActiveVersion::UniqueVersionCollision.match?(error, version_column: version_column_sym)
             raise error if attempt >= 2
 
-            max_version = revisions_scope.uncached { revisions_scope.maximum(version_column_sym) } || 0
+            max_version = self.class.revision_class.uncached { stored_revision_version(identity) }
             revision_attrs[version_column_sym] = max_version + 1
             retry
           end
@@ -462,6 +344,7 @@ module ActiveVersion
 
         def handle_revision_errors(error, revision_attrs:, version_column_sym:, new_version:, invalid_record: nil)
           ActiveVersion::Instrumentation.instrument_revision_write_failed(self, error: error)
+          propagate_history_interruption!(error)
           behavior = self.class.revision_options&.dig(:error_behavior) ||
             ActiveVersion.config.revision_error_behavior ||
             :exception
@@ -476,7 +359,7 @@ module ActiveVersion
               invalid_record: invalid_record
             )
           when :log
-            ActiveVersion.logger.warn(
+            ActiveVersion.logger&.warn(
               build_revision_error_message(
                 error,
                 revision_attrs: revision_attrs,
@@ -514,14 +397,105 @@ module ActiveVersion
               .map(&:name)
         end
 
-        def ensure_undo_redo_head_snapshot!(version_column)
-          return if instance_variable_defined?(:@active_version_pointer)
-
-          # Capture current state as a concrete head revision so redo can move forward.
-          head = create_snapshot!(use_old_values: false, debounce_time: -1)
-          head_version = head.respond_to?(version_column) ? head.public_send(version_column) : head[version_column]
-          instance_variable_set(:@active_version_pointer, head_version)
+        def initialize_dup(other)
+          @active_version_pointer = @active_version_pointer_history = nil
+          super
         end
+        private :initialize_dup
+
+        def revision_branch(version, lock: false)
+          klass = self.class.revision_class
+          key = klass.primary_key
+          raise ConfigurationError, "A revision cursor requires a primary key" unless key
+
+          column = revision_version_column
+          scope = revisions_scope.where(column => version..).reorder(column => :asc)
+          scope = scope.lock if lock
+          # Slot numbers can be reused. Retain row keys, not full snapshot payloads.
+          klass.uncached { scope.pluck(column, *Array(key), :updated_at) }
+        end
+
+        def revision_cursor(revision, version, step)
+          row = [version, *revision.id, revision[:updated_at]]
+          return Cursor.new(row, @active_version_pointer) if step == :undo && @active_version_pointer
+
+          cursor = if step == :redo
+            @active_version_pointer.following
+          else
+            tail = nil
+            revision_branch(version).reverse_each { |item| tail = Cursor.new(item, tail) }
+            tail
+          end
+          raise ActiveRecord::StaleObjectError.new(self, "switch") unless cursor&.row == row
+
+          cursor
+        end
+
+        # At READ COMMITTED, select the branch in a fresh statement after waiting.
+        def lock_revision_source!(check_head: false)
+          Identity.check_key!(self)
+          fields = Identity.source_columns(self.class, self.class.revision_identity_resolver)
+          return if fields.empty? && self.class.connection.adapter_name != "PostgreSQL"
+
+          source = self.class.where(self.class.primary_key => [id_in_database]).lock("FOR NO KEY UPDATE")
+          source = source.where(fields.index_with { |name| self[name] }) if fields.any?
+          columns = revision_payload_columns & self.class.column_names if check_head
+          if columns&.any?
+            # A stale first undo would save the wrong live values for redo.
+            expected = columns.map { |name| attribute_in_database(name) }
+            expected = expected.first if columns.one?
+            return if source.pluck(*columns) == [expected]
+          elsif source.exists?
+            return
+          end
+          raise ActiveRecord::StaleObjectError.new(self, "update")
+        end
+        private :lock_revision_source!
+
+        def truncate_revision_branch!
+          lock_revision_source!
+          version = @active_version_pointer.version
+          selected = @active_version_pointer.rows
+          unless revision_branch(version, lock: true) == selected
+            raise ActiveRecord::StaleObjectError.new(self, "update")
+          end
+
+          delete_redo_rows(selected) if selected.size > 1
+          revisions.reset
+          move_revision_pointer(nil)
+        end
+
+        def delete_redo_rows(selected)
+          klass = self.class.revision_class
+          key = klass.primary_key
+          selected.shift
+          ids = selected.map! { |row| key.is_a?(Array) ? row[1...-1] : row[1] }
+          # Pass large integer sets as one PostgreSQL array. Keep exact keys even across gaps.
+          if ids.size >= 100 && klass.connection.adapter_name == "PostgreSQL" && klass.columns_hash[key]&.type == :integer && ids.all?(Integer)
+            column = klass.connection.quote_column_name(key)
+            revisions_scope.where("#{column} = ANY (?::bigint[])", "{#{ids.join(",")}}").delete_all
+          else
+            revisions_scope.where(key => ids).delete_all
+          end
+        end
+        private :revision_branch, :revision_cursor, :truncate_revision_branch!, :delete_redo_rows
+
+        def move_revision_pointer(cursor)
+          transaction = self.class.current_transaction
+          if transaction.open?
+            # Several moves can share a transaction. Only undo the discarded suffix,
+            # regardless of the order in which rollback callbacks run.
+            history = @active_version_pointer_history ||= []
+            offset = history.size
+            history << @active_version_pointer
+            transaction.after_rollback do
+              @active_version_pointer = history.slice!(offset..).first if offset < history.size
+            end
+            transaction.after_commit { history.clear }
+          end
+          @active_version_pointer = cursor
+        end
+        private :move_revision_pointer
 
         def snapshot_base_attributes(use_old_values)
           attrs = if use_old_values
@@ -530,7 +504,7 @@ module ActiveVersion
               # overlay persisted ("old") values for changed columns.
               # Using only attributes_in_database would keep only changed keys
               # and can drop required NOT NULL columns on revision rows.
-              merged = attributes.dup
+              merged = attributes
               attributes_in_database.each do |key, value|
                 merged[key] = value
               end
@@ -548,27 +522,33 @@ module ActiveVersion
         end
 
         def revision_payload_columns
-          @revision_payload_columns ||= begin
-            revision_class = self.class.revision_class
-            foreign_keys = Array(revision_class.source_foreign_key).map(&:to_s)
-            version_column = revision_version_column.to_s
-
-            revision_class.column_names - ["id", "created_at", "updated_at", *foreign_keys, version_column]
+          columns = @revision_payload_columns ||= begin
+            klass = self.class.revision_class
+            klass.column_names - ["id", "created_at", "updated_at", *revision_identity_columns,
+              *source_primary_key_columns, revision_version_column.to_s]
           end
+          options = self.class.revision_options
+          return columns unless options
+
+          columns &= options[:only] if options[:only].any?
+          options[:except].any? ? columns - options[:except] : columns
         end
+
+        def revision_payload(values, only = nil, except = nil, snapshot: false)
+          columns = revision_payload_columns
+          columns &= Array.wrap(only).map(&:to_s) if only
+          columns -= Array.wrap(except).map(&:to_s) if except
+          payload = values.slice(*columns)
+          snapshot ? payload : payload.delete_if { |key, _| deleted_column?(key) }
+        end
+        private :revision_payload
 
         def changes_to(version: nil, data: {}, from: 0)
           return data unless version
 
-          foreign_keys = revision_identity_columns
-          version_column = revision_version_column.to_s
-
-          revisions_scope.where("#{version_column} >= ? AND #{version_column} <= ?", from, version)
-            .order(version_column => :asc)
-            .each_with_object(data.dup) do |rev, acc|
-              rev.attributes.except(*source_primary_key_columns, "created_at", "updated_at", version_column.to_s, *foreign_keys)
-                .each { |k, v| acc[k] = v }
-            end
+          column = revision_version_column
+          revision = revisions_scope.where(column => from..).where(column => ..version).order(column => :desc).first
+          revision ? data.merge(revision_payload(revision.attributes)) : data.dup
         end
 
         def build_diff(base, current)

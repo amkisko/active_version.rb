@@ -1,12 +1,13 @@
+require "active_version/history_transactions"
 require "active_version/revisions/has_revisions/revision_queries"
 require "active_version/revisions/has_revisions/revision_manipulation"
-require "json"
 
 module ActiveVersion
   module Revisions
     # Concern for models that have revisions
     module HasRevisions
       extend ActiveSupport::Concern
+      include HistoryTransactions
       include RevisionQueries
       include RevisionManipulation
 
@@ -113,6 +114,10 @@ module ActiveVersion
 
           # Set up callbacks based on options
           setup_revision_callbacks(revision_options)
+        end
+
+        def revision_identity_resolver
+          revision_class.active_version_revision_schema[:identity_resolver] || revision_options&.[](:identity_resolver)
         end
 
         # Check if model has revisions configured
@@ -247,67 +252,26 @@ module ActiveVersion
         version_column = revision_version_column
         revision_class = self.class.revision_class
 
-        base_attrs = snapshot_base_attributes(use_old_values)
-        snapshot_attrs = if only
-          base_attrs.slice(*Array.wrap(only).map(&:to_s))
-        elsif except
-          base_attrs.except(*Array.wrap(except).map(&:to_s))
-        else
-          base_attrs
-        end
-        snapshot_attrs.delete_if { |k, _v| deleted_column?(k) }
+        identity = active_version_revision_identity_map
+        version ||= stored_revision_version(identity) + 1
+        attributes = revision_payload(snapshot_base_attributes(use_old_values), only, except)
+        attributes.merge!(identity)
+        attributes[version_column.to_s] = version
+        attributes["created_at"] = attributes["updated_at"] = timestamp
 
-        next_version = version || (current_version + 1)
-        revision_attrs = snapshot_attrs.merge(
-          active_version_revision_identity_map.transform_keys(&:to_s)
-        ).merge(
-          version_column.to_s => next_version,
-          "created_at" => timestamp,
-          "updated_at" => timestamp
-        )
-
-        connection = revision_class.connection
-        table_name = connection.quote_table_name(revision_class.table_name)
-        columns = revision_attrs.keys
-        column_list = columns.map { |col| connection.quote_column_name(col) }.join(", ")
-        values_list = columns.map { |col| connection.quote(revision_sql_value(revision_attrs[col])) }.join(", ")
-
-        sql = "INSERT INTO #{table_name} (#{column_list}) VALUES (#{values_list})"
-        return sql unless upsert
-
-        conflict_cols = revision_identity_columns.map(&:to_s) + [version_column.to_s]
-        updatable_columns = columns - conflict_cols - ["id", "created_at"]
-        if updatable_columns.empty?
-          "#{sql} ON CONFLICT (#{conflict_cols.map { |col| connection.quote_column_name(col) }.join(", ")}) DO NOTHING"
-        else
-          assignments = updatable_columns.map do |col|
-            qcol = connection.quote_column_name(col)
-            "#{qcol} = EXCLUDED.#{qcol}"
-          end.join(", ")
-          "#{sql} ON CONFLICT (#{conflict_cols.map { |col| connection.quote_column_name(col) }.join(", ")}) DO UPDATE SET #{assignments}"
-        end
+        target = identity.keys + [version_column.to_s] if upsert
+        HistorySQL.insert(revision_class, [attributes], conflict_target: target)
       end
-
-      private
-
-      public
 
       def active_version_revision_identity_map
         columns = revision_identity_columns
         values = active_version_revision_identity_values
 
-        case values
-        when Hash
-          values.transform_keys(&:to_s).slice(*columns)
-        when Array
-          columns.zip(values).to_h
-        else
-          {columns.first => values}
-        end
+        ActiveVersion::Identity.resolve(columns, values)
       end
 
       def active_version_revision_identity_values
-        resolver = self.class.revision_options && self.class.revision_options[:identity_resolver]
+        resolver = self.class.revision_identity_resolver
         return default_revision_identity_values if resolver.nil?
 
         case resolver
@@ -321,27 +285,12 @@ module ActiveVersion
       end
 
       def revision_identity_columns
-        Array(self.class.revision_class.source_foreign_key).map(&:to_s)
+        keys = self.class.revision_class.source_foreign_key
+        keys.is_a?(Array) ? keys.map(&:to_s) : [keys.to_s]
       end
 
       def default_revision_identity_values
-        columns = revision_identity_columns
-        return id if columns.one?
-
-        source_primary_key_columns.map { |column| self[column] }
-      end
-
-      def revision_sql_value(value)
-        case value
-        when Hash, Array
-          ActiveVersion.json_encode(value)
-        when Time, DateTime
-          value.utc
-        when Date
-          value.to_time.utc
-        else
-          value
-        end
+        id
       end
 
       # Get the effective version column for revisions.
@@ -361,9 +310,6 @@ module ActiveVersion
       end
 
       def should_create_revision?
-        # Check basic conditions
-        # In before_update callbacks, we're already in an update, so assume there are changes
-        # The changes hash might be empty at this point, but we're updating so there must be changes
         unless persisted?
           return false
         end
@@ -391,19 +337,19 @@ module ActiveVersion
       end
 
       def create_revision_before_update
-        pointer = instance_variable_get(:@active_version_pointer)
-        truncated_forward_history = false
-        if pointer
-          version_column = revision_version_column
-          # Classic linear undo/redo behavior: editing after undo drops forward history.
-          revisions_scope.where("#{version_column} > ?", pointer).delete_all
-          revisions.reset
-          remove_instance_variable(:@active_version_pointer)
-          truncated_forward_history = true
+        return if partial_updates? && !has_changes_to_save?
+
+        stored = history_before_write(self.class.revision_identity_resolver) { revision_payload_columns }
+        # Rails can advance a timestamp even when a full save changes no other field.
+        if !partial_updates? && (changed_attribute_names_to_save - timestamp_attributes_for_update_in_model).empty?
+          written = attributes_for_update(attribute_names) & revision_payload_columns
+          return unless stored && written.any? { |name| stored[name] != self[name] }
         end
-        # Check if we should create revision
-        return unless should_create_revision?
-        return if truncated_forward_history && latest_revision_matches_current_state?
+
+        if @active_version_pointer
+          truncate_revision_branch!
+          return if latest_revision_matches_current_state?(stored)
+        end
 
         result = create_snapshot!(use_old_values: true)
         return unless result
@@ -426,17 +372,17 @@ module ActiveVersion
         revisions.reset
       end
 
-      def latest_revision_matches_current_state?
+      def latest_revision_matches_current_state?(stored)
         version_column = revision_version_column
-        latest = revisions_scope.order(version_column => :desc).first
+        latest = revisions_scope.order(version_column => :desc).take
         return false unless latest
 
-        base_attrs = snapshot_base_attributes(true)
         revision_payload_columns.all? do |column|
-          next true if deleted_column?(column)
-          next true unless base_attrs.key?(column.to_s)
-
-          latest.read_attribute(column.to_s) == base_attrs[column.to_s]
+          if stored&.key?(column)
+            latest.read_attribute(column) == stored[column]
+          else
+            deleted_column?(column) || latest.read_attribute(column) == attribute_in_database(column)
+          end
         end
       end
     end

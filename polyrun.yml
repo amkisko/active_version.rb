@@ -36,3 +36,22 @@ partition:
           - translations_spec
           - module_compatibility
         default_priority: 5
+
+suites:
+  history:
+    quality:
+      property:
+        enabled: true
+        files: [spec/properties/history.rb]
+        cases: 12
+    mutation:
+      enabled: true
+      subjects:
+        - ActiveVersion::Audits::AuditRecord#new_attributes
+        - ActiveVersion::Audits::AuditRecord#old_attributes
+        - ActiveVersion::Revisions::HasRevisions::RevisionQueries#at_version
+        - ActiveVersion::Revisions::HasRevisions::RevisionQueries#current_version
+      operators: [operator, body]
+      command: [bundle, exec, polyrun, --suite, history, property, run, --cases, "4", --seed, "1729"]
+      staging:
+        exclude: [vendor, node_modules, tmp, log, pkg, benchmarks, examples, docs, "*.gem"]

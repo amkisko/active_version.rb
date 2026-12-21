@@ -22,7 +22,7 @@ module ActiveVersion
             JSON.parse(value)
           rescue JSON::ParserError => error
             ActiveVersion.log_debug(
-              "[ActiveVersion::Audits::AuditRecord::Serializers::Json] failed to parse audit payload: #{error.message}"
+              "[ActiveVersion::Audits::AuditRecord::Serializers::Json] failed to parse audit payload (#{error.class})"
             )
             value
           end
@@ -48,7 +48,7 @@ module ActiveVersion
             YAML.safe_load(value, permitted_classes: PERMITTED_CLASSES, aliases: false)
           rescue Psych::SyntaxError, Psych::DisallowedClass, Psych::AliasesNotEnabled, ArgumentError => error
             ActiveVersion.log_debug(
-              "[ActiveVersion::Audits::AuditRecord::Serializers::Yaml] failed to parse audit payload: #{error.message}"
+              "[ActiveVersion::Audits::AuditRecord::Serializers::Yaml] failed to parse audit payload (#{error.class})"
             )
             value
           end

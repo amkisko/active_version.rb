@@ -16,18 +16,13 @@ module ActiveVersion
     }.freeze
 
     class << self
-      # Clear memoized `listening?` probes (tests stub the notifier between examples).
-      def reset_listening_cache!
-        @listening_cache = nil
-      end
-
       # Instrument a translation creation
       def instrument_translation_created(translation, source)
         instrument_event(:translation_created) do
           {
             translation: translation,
             source: source,
-            locale: translation.locale
+            locale: translation_locale(translation)
           }
         end
       end
@@ -38,7 +33,7 @@ module ActiveVersion
           {
             translation: translation,
             source: source,
-            locale: translation.locale
+            locale: translation_locale(translation)
           }
         end
       end
@@ -49,7 +44,7 @@ module ActiveVersion
           {
             translation: translation,
             source: source,
-            locale: translation.locale,
+            locale: translation_locale(translation),
             translation_id: translation.id
           }
         end
@@ -69,36 +64,8 @@ module ActiveVersion
 
       # Instrument a revision creation
       def instrument_revision_created(revision, source)
-        source_class = source&.class
-        source_class ||= revision.class.source_class if revision.class.respond_to?(:source_class)
-        version_value = nil
-
-        if source_class
-          version_column = ActiveVersion.column_mapper.column_for(source_class, :revisions, :version)
-          version_value = if revision.respond_to?(version_column)
-            revision.public_send(version_column)
-          else
-            revision[version_column]
-          end
-        else
-          version_value = revision[ActiveVersion.config.revision_version_column] if revision.respond_to?(:[])
-          version_value ||= revision.version if revision.respond_to?(:version)
-        end
-
         instrument_event(:revision_created) do
-          {
-            revision: revision,
-            source: source,
-            version: version_value
-          }
-        end
-      rescue NameError
-        instrument_event(:revision_created) do
-          {
-            revision: revision,
-            source: source,
-            version: nil
-          }
+          {revision: revision, source: source, version: history_version(revision, source, :revisions)}
         end
       end
 
@@ -137,39 +104,10 @@ module ActiveVersion
       end
 
       # Instrument an audit creation
-      def instrument_audit_created(audit, auditable)
-        source_class = auditable&.class
-        source_class ||= audit.class.source_class if audit.class.respond_to?(:source_class)
-        version_value = nil
-
-        if source_class
-          version_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :version)
-          version_value = if audit.respond_to?(version_column)
-            audit.public_send(version_column)
-          else
-            audit[version_column]
-          end
-        else
-          version_value = audit[ActiveVersion.config.audit_version_column] if audit.respond_to?(:[])
-          version_value ||= audit.version if audit.respond_to?(:version)
-        end
-
+      def instrument_audit_created(audit, auditable = nil)
         instrument_event(:audit_created) do
-          {
-            audit: audit,
-            auditable: auditable,
-            action: audit.action,
-            version: version_value
-          }
-        end
-      rescue NameError
-        instrument_event(:audit_created) do
-          {
-            audit: audit,
-            auditable: auditable,
-            action: audit.action,
-            version: nil
-          }
+          auditable = yield if block_given?
+          {audit: audit, auditable: auditable, action: audit.action, version: history_version(audit, auditable, :audits)}
         end
       end
 
@@ -196,6 +134,28 @@ module ActiveVersion
 
       private
 
+      def history_version(record, source, kind)
+        model = source&.class
+        model ||= record.class.source_class if record.class.respond_to?(:source_class)
+        if model
+          column = ActiveVersion.column_mapper.column_for(model, kind, :version)
+          return record.respond_to?(column) ? record.public_send(column) : record[column]
+        end
+
+        column = (kind == :audits) ? ActiveVersion.config.audit_version_column : ActiveVersion.config.revision_version_column
+        value = record[column] if record.respond_to?(:[])
+        value ||= record.version if record.respond_to?(:version)
+        value
+      rescue NameError
+        nil
+      end
+
+      def translation_locale(translation)
+        return translation.locale unless translation.class.respond_to?(:locale_column_name)
+
+        translation[translation.class.locale_column_name]
+      end
+
       def instrument_event(event_key)
         event_name = EVENTS[event_key]
         return unless event_name
@@ -206,10 +166,7 @@ module ActiveVersion
       end
 
       def listening?(event_name)
-        @listening_cache ||= {}
-        return @listening_cache[event_name] if @listening_cache.key?(event_name)
-
-        @listening_cache[event_name] = ActiveSupport::Notifications.notifier.listening?(event_name)
+        ActiveSupport::Notifications.notifier.listening?(event_name)
       rescue => e
         log_debug("listener probe failed for #{event_name}: #{e.class}: #{e.message}; assuming listeners may exist")
         true
@@ -220,7 +177,7 @@ module ActiveVersion
 
         {
           class: error.class.name,
-          message: error.message
+          message: (defined?(ActiveRecord::StatementInvalid) && error.is_a?(ActiveRecord::StatementInvalid)) ? "[FILTERED]" : error.message
         }
       end
 

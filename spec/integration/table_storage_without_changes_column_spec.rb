@@ -16,7 +16,7 @@ RSpec.describe "Table storage audits without audited_changes column", type: :int
     reset_active_version_context
   end
 
-  it "auto-detects table storage from audit schema and infers audited columns" do
+  around do |example|
     conn = ActiveRecord::Base.connection
     conn.create_table :column_audit_posts, force: true do |t|
       t.string :title, null: false
@@ -62,6 +62,24 @@ RSpec.describe "Table storage audits without audited_changes column", type: :int
     Object.const_set(:ColumnAuditPost, column_post_class)
     ColumnAuditPostAudit.setup_associations if ColumnAuditPostAudit.respond_to?(:setup_associations)
 
+    example.run
+  ensure
+    Object.send(:remove_const, "ColumnAuditPost") if Object.const_defined?("ColumnAuditPost")
+    Object.send(:remove_const, "ColumnAuditPostAudit") if Object.const_defined?("ColumnAuditPostAudit")
+    conn.drop_table(:column_audit_post_audits, if_exists: true) if conn.data_source_exists?(:column_audit_post_audits)
+    conn.drop_table(:column_audit_posts, if_exists: true) if conn.data_source_exists?(:column_audit_posts)
+  end
+
+  it "copies unchanged columns from the locked source on a partial update" do
+    skip "requires PostgreSQL locks" unless DatabaseHelper.postgres_adapter?
+
+    post = ColumnAuditPost.create!(title: "old", published: true)
+    ColumnAuditPost.find(post.id).update!(title: "peer")
+    ColumnAuditPost.with_audited_options(storage: "mirror_columns") { post.update!(published: false) }
+    expect(post.audits.ascending.last).to have_attributes(title: "peer", published: false)
+  end
+
+  it "auto-detects table storage from audit schema and infers audited columns" do
     post = ColumnAuditPost.create!(
       title: "v1",
       body: "body",
@@ -83,12 +101,27 @@ RSpec.describe "Table storage audits without audited_changes column", type: :int
     expect(latest.title).to eq("v2")
     expect(latest.published).to eq(true)
 
+    ColumnAuditPost.with_audited_options(except: :title) do
+      expect { post.update!(title: "private") }.not_to change(ColumnAuditPostAudit, :count)
+      post.update!(title: "private again", published: false)
+      expect(post.audits.last.title).to be_nil
+      expect(post.audits.last.published).to be(false)
+    end
+    ColumnAuditPost.with_audited_options(only: :published) do
+      post.update!(published: true)
+      expect(post.audits.last.title).to be_nil
+      post.published = false
+      ColumnAuditPostAudit.batch_insert([post])
+      expect(post.audits.reload.last).to have_attributes(title: nil, published: false)
+    end
+
+    other = Post.create!(title: "separate history")
+    expect {
+      PostAudit.batch_insert([other, post], force: true)
+    }.to raise_error(ActiveVersion::ConfigurationError)
+    expect(other.audits.count).to eq(1)
+
     # Filtering directly on audit record columns.
     expect(ColumnAuditPostAudit.where(title: "v2", published: true).count).to eq(1)
-  ensure
-    Object.send(:remove_const, "ColumnAuditPost") if Object.const_defined?("ColumnAuditPost")
-    Object.send(:remove_const, "ColumnAuditPostAudit") if Object.const_defined?("ColumnAuditPostAudit")
-    conn.drop_table(:column_audit_post_audits, if_exists: true) if conn.data_source_exists?(:column_audit_post_audits)
-    conn.drop_table(:column_audit_posts, if_exists: true) if conn.data_source_exists?(:column_audit_posts)
   end
 end

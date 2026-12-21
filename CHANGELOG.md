@@ -1,5 +1,35 @@
 # CHANGELOG
 
+## 2.2.0 (2026-12-21)
+
+- Serialize competing audit batches and update or destroy callbacks on the same persisted row at PostgreSQL `READ COMMITTED`. For separately generated SQL, hold the source lock from generation through commit.
+- Roll back failed audit and revision batches with source writes on the same connection. Omit changes reverted inside the block and reject mixed destinations.
+- Run audit capture blocks once, even when empty. Nested `batch_insert` calls for the same destination return `0` and queue events in order for the outer batch.
+- Group version reads for up to 500 integer audit identities at a time, including captured writes. Execute every separate audit and revision insert on SQLite.
+- Roll back history when a callback cancels an update or destroy. Propagate database cancellations and lock timeouts even with silent or logged error handling.
+- Record stored values after a PostgreSQL lock wait and changes overwritten by full-row saves. Exclude unsaved edits from destroy audits.
+- Reject stale source keys and raise `ActiveVersion::ConfigurationError` when a resolver omits an identity column. Return no matches for incomplete or malformed history lookups.
+- Use the same owner for version selection and insertion. Honor custom audit keys and `class_name` in history queries, reconstruction, compaction and notifications.
+- Apply destination encryption and custom serializers to generated history SQL. Regenerate queued SQL and review older rows for plaintext and excluded fields. Existing history is unchanged.
+- Apply audit field restrictions to generated snapshots, virtual attributes and mirror columns. Keep exclusions intact when callers edit option copies.
+- Mask redacted and encrypted collections without revealing their length in snapshots. Preserve redaction when normalizing enums.
+- Preserve arrays in mirror audits and capture collections and context as they were at write time.
+- Return read-only snapshots from `audit.revision`. Leave excluded fields at model defaults and avoid running custom setters twice.
+- Read decoded payloads through `audited_changes` and `audited_context`. On Rails 7.2, direct bracket reads of text columns can now return encoded strings.
+- Honor `max_audits` with encrypted and custom storage. Roll back incomplete merges and preserve unchanged fields under the current exclusion and redaction rules.
+- Skip discarded JSON events when reading retained history. Return the last matching audit number when all matching events have been compacted.
+- Omit database statement details from failure notifications and audit warnings. Keep malformed payload contents out of built-in parser diagnostics.
+- Reject stale undo, replaced redo targets and edits that would discard a changed redo branch. After `ActiveRecord::StaleObjectError`, review the pending edit against a fresh record.
+- Read committed revisions after waiting for a PostgreSQL writer. Reduce reads on long undo and redo chains and restore the cursor on rollback.
+- Preserve redo after unchanged or timestamp-only saves and appended restores. Keep unversioned peer edits recoverable when branching.
+- Apply `has_revisions` field restrictions to snapshots, batches and restores. Complete partially loaded snapshots from stored values.
+- Run undo, redo and switch operations outside revision capture. Assign implicit revision upserts a version above the stored branch.
+- Keep translated searches within the requested locale, source keys and existing filters. Match string and symbol locale keys and honor custom locale columns in notifications.
+- Copy loaded translation fields without invoking model commands or replacing unloaded values. Roll back source creation if the default translation fails validation.
+- Isolate `with_context` across fibers. Inherit enclosing keys in nested blocks and omit request defaults in explicit blocks. Restore the prior PostgreSQL context when a transactional block exits.
+- Deliver events to late subscribers and avoid duplicate notifications when a listener raises `NameError`.
+- Generate PostgreSQL triggers for the matching history tables and skip cancelled updates. Reduce work on wide rows and support version columns named `new_version`. Reinstall existing triggers in a new migration to adopt these changes.
+
 ## 2.1.2 (2026-11-18)
 
 - Fix audit `json` / `jsonb` writes so payloads stay native objects; text-backed columns still store JSON strings, and string-shaped legacy rows still decode on read.

@@ -48,43 +48,9 @@ RSpec.describe ActiveVersion::Audits::HasAudits do
     end
   end
 
-  describe "#audit_sql" do
-    let(:instance) { model_class.new(title: "Hello") }
-
-    it "responds to audit_sql method" do
-      expect(instance).to respond_to(:audit_sql)
-    end
-  end
-
-  describe "#audit_revision" do
-    let(:instance) { model_class.new }
-
-    it "responds to audit_revision method" do
-      expect(instance).to respond_to(:audit_revision)
-    end
-  end
-
-  describe "#audit_revision_at" do
-    let(:instance) { model_class.new }
-
-    it "responds to audit_revision_at method" do
-      expect(instance).to respond_to(:audit_revision_at)
-    end
-  end
-
-  describe "#own_and_associated_audits" do
-    let(:instance) { model_class.new }
-
-    it "responds to own_and_associated_audits method" do
-      expect(instance).to respond_to(:own_and_associated_audits)
-    end
-  end
-
-  describe "#without_auditing" do
-    let(:instance) { model_class.new }
-
-    it "responds to without_auditing method" do
-      expect(instance).to respond_to(:without_auditing)
+  %i[audit_sql audit_revision audit_revision_at own_and_associated_audits without_auditing].each do |method|
+    it "exposes ##{method} on the source" do
+      expect(model_class.public_method_defined?(method)).to be(true)
     end
   end
 end

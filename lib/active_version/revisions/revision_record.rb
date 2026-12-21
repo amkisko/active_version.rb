@@ -9,6 +9,8 @@ module ActiveVersion
       include SQLBuilder
 
       included do
+        extend ActiveVersion::Identity::SlotValidation
+
         class_attribute :active_version_revision_schema, instance_writer: false, default: {}
 
         # Mark this as a revision record
@@ -38,7 +40,7 @@ module ActiveVersion
             return schema_foreign_key.is_a?(Array) ? schema_foreign_key.map(&:to_s) : schema_foreign_key.to_s
           end
 
-          model_name = source_name.to_s.classify
+          model_name = @source_model_name ||= source_name.to_s.classify
           options = ActiveVersion.registry.config_for_model_name(model_name, :revisions) || {}
           options = ActiveVersion.registry.config_for(source_class, :revisions) || {} if options.empty?
           foreign_key = options[:foreign_key].presence || "#{source_name}_id"
@@ -55,7 +57,7 @@ module ActiveVersion
             return schema_identity_resolver if schema_identity_resolver.is_a?(String) && schema_identity_resolver.present?
           end
 
-          model_name = source_name.to_s.classify
+          model_name = @source_model_name ||= source_name.to_s.classify
           options = ActiveVersion.registry.config_for_model_name(model_name, :revisions) || {}
           options = ActiveVersion.registry.config_for(source_class, :revisions) || {} if options.empty?
 
@@ -102,7 +104,7 @@ module ActiveVersion
               fallback_column = column_names.find { |name| name.end_with?("version") }
               version_column = fallback_column.to_sym if fallback_column
             end
-            validates version_column, presence: true, uniqueness: {scope: Array(source_foreign_key)} if version_column
+            validate_history_slot(version_column)
           rescue NameError, *ActiveVersion::Runtime.active_record_connection_errors
             # Source class not yet defined, will be set up later
           end

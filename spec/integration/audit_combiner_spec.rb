@@ -56,58 +56,74 @@ RSpec.describe "ActiveVersion AuditCombiner Integration", type: :integration do
       expect(versions).to eq([4, 5, 6])
     end
 
-    it "merges changes from combined audits" do
-      post_class = Class.new(Post) do
-        has_audits as: PostAudit, max_audits: 2, class_name: "Post"
+    [nil, "draft"].each do |status|
+      it "preserves untouched fields including #{status.inspect} after combining" do
+        post = Post.create!(title: "A", body: "old", status: status)
+        Post.with_audited_options(max_audits: 1) { post.update!(title: "B") }
+        expect(post.audit_revision(version: 2)).to have_attributes(title: "B", body: "old", status: status)
       end
-
-      post = post_class.create!(title: "v1", body: "body1")
-      post.title = "v2"
-      post.body = "body2"
-      post.save!
-      post.title = "v3"
-      post.body = "body3"
-      post.save!
-      post.title = "v4"
-      post.body = "body4"
-      post.save!
-
-      # Oldest audit (version 2) should have merged changes from version 1
-      combined_audit = post.audits.find_by(version: 2)
-      expect(combined_audit).to be_present
-
-      # Verify changes were merged
-      changes = combined_audit.audited_changes
-      expect(changes).to be_a(Hash)
-      # The combined audit should contain changes from the merged audits
     end
 
-    it "merges contexts from combined audits" do
-      post_class = Class.new(Post) do
-        has_audits as: PostAudit, max_audits: 2, class_name: "Post"
+    it "preserves each retained state and the latest context per key across repeated merges" do
+      post = ActiveVersion.with_context({origin: "create"}) { Post.create!(title: "A", status: "draft") }
+      Post.with_audited_options(max_audits: 2) do
+        %w[B C D].each do |title|
+          post.audit_context = {step: title}
+          post.update!(title: title, status: nil)
+        end
       end
+      expect(post.active_audits.map(&:version).sort).to eq([3, 4])
+      expect(post.audit_revision(version: 3)).to have_attributes(title: "C", status: nil)
+      expect(post.audit_revision(version: 4)).to have_attributes(title: "D", status: nil)
+      expect(post.audits.find_by!(version: 3).audited_context).to eq("origin" => "create", "step" => "C")
+    end
 
-      post = nil
-      ActiveVersion.with_context("request_id" => "req1") do
-        post = post_class.create!(title: "v1")
-      end
+    it "distinguishes scalar and array snapshots from update pairs" do
+      post = Post.without_auditing { Post.create!(title: "A") }
+      PostAudit.create!(auditable_type: "Post", auditable_id: post.id, action: "create", version: 1,
+        audited_changes: {"body" => %w[left right], "status" => false, "title" => "A"})
+      Post.with_audited_options(max_audits: 1) { post.update!(title: "B") }
+      retained = post.audits.find_by!(version: 2)
+      expect(retained.new_attributes).to eq("body" => %w[left right], "status" => false, "title" => "B")
+      expect(retained.old_attributes).to include("body" => nil, "status" => nil)
+    end
 
-      ActiveVersion.with_context("request_id" => "req2") do
-        post.title = "v2"
-        post.save!
-      end
+    it "reads scalar fields already present in legacy combined updates" do
+      post = Post.create!(title: "A")
+      row = PostAudit.create!(auditable_type: "Post", auditable_id: post.id, action: "update", version: 2,
+        audited_changes: {"body" => "long", "status" => false, "title" => ["A", "B"]})
+      expect(row.reload.new_attributes).to eq("body" => "long", "status" => false, "title" => "B")
+      expect(row.old_attributes).to eq("body" => nil, "status" => nil, "title" => "A")
+    end
 
-      ActiveVersion.with_context("request_id" => "req3") do
-        post.title = "v3"
-        post.save!
-      end
+    it "leaves unreadable history intact when enforcing retention" do
+      post = Post.create!(title: "A")
+      post.audits.update_all(audited_changes: "{invalid")
+      Post.with_audited_options(max_audits: 1) { post.update!(title: "B") }
+      expect(post.audits.ascending.map(&:audited_changes)).to eq(["{invalid", {"title" => ["A", "B"]}])
+    end
 
-      # After combining, the oldest audit should have merged contexts
-      combined_audit = post.audits.find_by(version: 2)
-      if combined_audit
-        context = combined_audit.audited_context
-        expect(context).to be_a(Hash) if context
+    it "applies current exclusions and redaction to fields carried forward" do
+      post = Post.create!(title: "A", body: "old", status: "secret")
+      Post.with_audited_options(max_audits: 1, except: :body, redacted: :status) { post.update!(title: "B") }
+      retained = post.audits.last.new_attributes
+      expect(retained.keys).to contain_exactly("title", "status")
+      expect(retained["status"]).to eq("[REDACTED]")
+    end
+
+    it "selects the merge prefix with one history read in addition to version allocation" do
+      post = Post.create!(title: "A")
+      post.update!(title: "B")
+      reads = 0
+      listener = lambda do |*args|
+        sql = args.last.fetch(:sql)
+        reads += 1 if sql.start_with?("SELECT") && sql.include?(PostAudit.table_name)
       end
+      Post.with_audited_options(max_audits: 1) do
+        ActiveSupport::Notifications.subscribed(listener, "sql.active_record") { post.update!(title: "C") }
+      end
+      expect(reads).to be <= 2
+      expect(post.active_audits.map(&:version)).to eq([3])
     end
 
     it "respects max_audits from configuration" do

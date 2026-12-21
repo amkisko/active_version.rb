@@ -27,6 +27,13 @@ jobs:
       - name: Run lint
         run: make lint
 
+      - name: Check release gem sizes
+        run: ruby usr/bin/release.rb --build-only --output "$RUNNER_TEMP/release"
+
+
+      - name: Check audit replay, revision invariants and mutation detection
+        run: make test-history
+
   test:
     needs: quality
     runs-on: ubuntu-latest

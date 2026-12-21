@@ -4,7 +4,7 @@
 - Type: Standards Track
 - Status: Stable
 - Created: 2026-08-18
-- Author: Andrei Makarov
+- Author: Andrei Makarov (@amkisko)
 - Relates: RFC 0002, RFC 0006
 
 ## Summary

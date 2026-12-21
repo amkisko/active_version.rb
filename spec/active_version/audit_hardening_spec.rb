@@ -42,29 +42,33 @@ RSpec.describe "ActiveVersion audit hardening", type: :integration do
     end
 
     it "does not silence audits on another thread" do
-      barrier = Queue.new
-      release = Queue.new
-      other_audit_count = nil
-
-      thread = Thread.new do
-        barrier.pop
-        post = Post.create!(title: "other-thread")
-        post.update!(title: "other-thread-updated")
-        other_audit_count = post.audits.count
-        release.push(true)
-      end
-
       ActiveVersion.without_auditing do
-        barrier.push(true)
-        release.pop
+        count = Thread.new do
+          DatabaseHelper.define_schema unless DatabaseHelper.required_tables_exist?
+          post = Post.create!(title: "other-thread")
+          post.update!(title: "other-thread-updated")
+          post.audits.count
+        end.value
+        expect(count).to eq(2)
         silenced = Post.create!(title: "silenced")
         silenced.update!(title: "still-silenced")
         expect(silenced.audits.count).to eq(0)
       end
-
-      thread.join
-      expect(other_audit_count).to be >= 1
     end
+  end
+
+  it "delivers audit events to subscribers installed after the first write" do
+    previous = ActiveSupport::Notifications.notifier
+    ActiveSupport::Notifications.notifier = ActiveSupport::Notifications::Fanout.new
+    post = Post.create!(title: "first")
+    versions = []
+    listener = ->(*args) { versions << args.last.fetch(:version) }
+    ActiveSupport::Notifications.subscribed(listener, "audit.active_version") do
+      post.update!(title: "second")
+    end
+    expect(versions).to eq([2])
+  ensure
+    ActiveSupport::Notifications.notifier = previous
   end
 
   describe "context restore" do

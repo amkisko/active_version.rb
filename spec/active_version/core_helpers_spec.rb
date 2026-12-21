@@ -62,23 +62,6 @@ RSpec.describe "ActiveVersion core helpers" do
     Thread.current.thread_variable_set(:active_version_thread_key, nil)
   end
 
-  it "executes transactional context setup and restore with open transaction" do
-    connection = instance_double("Connection")
-    allow(connection).to receive(:open_transactions).and_return(1)
-    allow(connection).to receive(:quote) { |value| "'#{value}'" }
-    allow(connection).to receive(:execute)
-    allow(connection).to receive(:adapter_name).and_return("PostgreSQL")
-    runtime_adapter = instance_double("RuntimeAdapter", base_connection: connection)
-    allow(ActiveVersion::Runtime).to receive(:adapter).and_return(runtime_adapter)
-
-    ActiveVersion.send(:with_transactional_context, {ip: "127.0.0.1"}) do
-      expect(ActiveVersion.context[:ip]).to eq("127.0.0.1")
-    end
-
-    expect(connection).to have_received(:execute).with(/SET LOCAL active_version\.context/)
-    expect(ActiveVersion.context[:ip]).to be_nil
-  end
-
   it "temporarily disables and restores auditing in without_auditing" do
     ActiveVersion.auditing_enabled = true
 

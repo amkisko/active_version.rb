@@ -17,6 +17,26 @@ RSpec.describe "ActiveVersion AuditRecord Callbacks Integration", type: :integra
     reset_active_version_context
   end
 
+  it "does not store unsaved fields as the destroyed row" do
+    post = Post.create!(title: "persisted")
+    post.title = "unsaved"
+    post.destroy!
+    expect(post.audits.ascending.last.audited_changes["title"]).to eq("persisted")
+  end
+
+  it "discards an aborted audit-only write inside a transaction" do
+    source = Class.new(ApplicationRecord) do
+      self.table_name = "posts"
+      include ActiveVersion::Audits::HasAudits
+
+      has_audits as: PostAudit, class_name: "Post"
+      before_update { throw :abort }
+    end
+    post = source.create!(title: "A")
+    source.transaction { expect(post.update(title: "B")).to be(false) }
+    expect(PostAudit.order(:version).pluck(:action)).to eq(["create"])
+  end
+
   describe "set_version_number" do
     it "sets version to 1 for create action" do
       post = Post.create!(title: "Hello")
@@ -239,18 +259,23 @@ RSpec.describe "ActiveVersion AuditRecord Callbacks Integration", type: :integra
       expect(audit).to be_persisted
     end
 
-    it "does not override context if already set during creation" do
-      ActiveVersion.context = {"global" => "value"}
+    it "round trips context on a direct audit insert" do
+      post = Post.create!(title: "one")
+      ActiveVersion.context = {actor: "writer"}
+      audit = PostAudit.create!(auditable_id: post.id, auditable_type: "Post", action: "update", version: 2, audited_changes: {})
+      expect(audit.reload.audited_context).to eq("actor" => "writer")
+    end
 
-      ActiveVersion.with_context("specific" => "value") do
-        post = Post.create!(title: "Hello")
-        audit = post.audits.first
+    it "keeps request defaults out of empty blocks and explicit batches" do
+      ActiveVersion.context = {request: "outside"}
+      post = ActiveVersion.with_context({}) { Post.create!(title: "one") }
+      expect(post.audits.first.audited_context).to be_empty
 
-        # Should use the specific context, not global
-        expect(audit.audited_context).to be_a(Hash)
-        expect(audit.audited_context["specific"]).to eq("value")
-        expect(audit.audited_context["global"]).to be_nil
+      ActiveVersion.with_context(actor: "inside") do
+        post.title = "two"
+        PostAudit.batch_insert([post])
       end
+      expect(post.audits.reload.last.audited_context).to eq("actor" => "inside")
     end
 
     it "merges instance context with global context" do
@@ -270,33 +295,34 @@ RSpec.describe "ActiveVersion AuditRecord Callbacks Integration", type: :integra
   describe "instrument_audit_created" do
     it "instruments audit creation events" do
       events = []
-      ActiveSupport::Notifications.subscribe("audit.active_version") do |name, started, finished, unique_id, payload|
-        events << {name: name, payload: payload}
+      listener = ->(*args) { events << args.last }
+      post = ActiveSupport::Notifications.subscribed(listener, "audit.active_version") { Post.create!(title: "Hello") }
+      expect(events).to contain_exactly(include(audit: post.audits.first, auditable: post))
+    end
+
+    {"audit.active_version" => NameError, "revision.active_version" => RuntimeError}.each do |event, error|
+      it "does not deliver #{event} again when the listener raises a name error" do
+        post = Post.create!(title: "Hello")
+        calls = 0
+        listener = lambda do |*|
+          calls += 1
+          raise NameError, "listener failed"
+        end
+        ActiveSupport::Notifications.subscribed(listener, event) do
+          expect { post.update!(title: "Updated") }.to raise_error(error, /listener failed|Failed to create revision: NameError/)
+        end
+        expect(calls).to eq(1)
+        expect(post.reload.title).to eq("Hello")
       end
-
-      post = Post.create!(title: "Hello")
-      audit = post.audits.first
-
-      expect(events.length).to eq(1)
-      expect(events[0][:name]).to eq("audit.active_version")
-      payload = events[0][:payload]
-      expect(payload[:audit]).to eq(audit)
-      expect(payload[:auditable]).to eq(post)
     end
 
     it "instruments multiple audit creations" do
-      events = []
-      ActiveSupport::Notifications.subscribe("audit.active_version") do |name, started, finished, unique_id, payload|
-        events << {name: name, payload: payload}
+      actions = []
+      listener = ->(*args) { actions << args.last[:audit].action }
+      ActiveSupport::Notifications.subscribed(listener, "audit.active_version") do
+        Post.create!(title: "Hello").update!(title: "Updated")
       end
-
-      post = Post.create!(title: "Hello")
-      post.title = "Updated"
-      post.save!
-
-      expect(events.length).to eq(2)
-      expect(events[0][:payload][:audit].action).to eq("create")
-      expect(events[1][:payload][:audit].action).to eq("update")
+      expect(actions).to eq(%w[create update])
     end
   end
 end

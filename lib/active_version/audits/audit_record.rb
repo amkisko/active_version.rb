@@ -1,3 +1,5 @@
+# frozen_string_literal: true
+
 require "securerandom"
 require "active_version/audits/sql_builder"
 require "active_version/audits/audit_record/callbacks"
@@ -52,8 +54,8 @@ module ActiveVersion
         end
 
         define_method(:audited_changes) do
-          value = read_attribute(self.class.audit_column_for(:changes))
-          self.class.deserialize_audit_payload(value, column_name: self.class.audit_column_for(:changes))
+          column = self.class.audit_column_for(:changes)
+          self.class.deserialize_audit_payload(read_attribute(column), column_name: column)
         end
 
         define_method(:audited_changes=) do |value|
@@ -62,8 +64,8 @@ module ActiveVersion
         end
 
         define_method(:audited_context) do
-          value = read_attribute(self.class.audit_column_for(:context))
-          parsed = self.class.deserialize_audit_payload(value, column_name: self.class.audit_column_for(:context))
+          column = self.class.audit_column_for(:context)
+          parsed = self.class.deserialize_audit_payload(read_attribute(column), column_name: column)
           # Return HashWithIndifferentAccess to support both symbol and string keys
           if parsed.is_a?(Hash)
             parsed.with_indifferent_access
@@ -81,7 +83,7 @@ module ActiveVersion
         def self.source_name
           return @source_name if @source_name
           return nil unless name
-          @source_name = name.underscore.gsub("_audit", "").to_sym
+          @source_name = name.underscore.delete_suffix("_audit").to_sym
         end
 
         # Get source model class (lazy)
@@ -132,16 +134,8 @@ module ActiveVersion
           end
 
           begin
-            # Set up polymorphic association only when conventional id/type columns exist.
-            auditable_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :auditable)
-            if column_names.include?("#{auditable_column}_id") && column_names.include?("#{auditable_column}_type")
-              send(
-                :belongs_to,
-                auditable_column,
-                polymorphic: true,
-                optional: ActiveVersion.config.audit_auditable_optional
-              )
-            end
+            @defer_auditable = !source_class.respond_to?(:audited_options) || !source_class.audited_options
+            setup_auditable(source_class) unless @defer_auditable
 
             # Set up user association (if configured)
             user_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :user)
@@ -247,16 +241,13 @@ module ActiveVersion
         scope :auditable_finder, ->(auditable_identity, auditable_type, identity_columns = nil) {
           auditable_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :auditable)
           type_key = "#{auditable_column}_type"
-          columns = Array(identity_columns.presence || "#{auditable_column}_id").map(&:to_s)
-          identity_map = case auditable_identity
-          when Hash
-            auditable_identity.transform_keys(&:to_s).slice(*columns)
-          when Array
-            columns.zip(auditable_identity).to_h
-          else
-            {columns.first => auditable_identity}
-          end
-          where({type_key => auditable_type}.merge(identity_map))
+          columns = source_identity_columns
+          next none if identity_columns && Array(identity_columns).map(&:to_s) != columns
+
+          identity_map = ActiveVersion::Identity.map(columns, auditable_identity)
+          next none unless identity_map && !identity_map.value?(nil) && auditable_type.is_a?(String)
+
+          where(identity_map.merge(type_key => auditable_type))
         }
 
         # Serialization for audit payload columns
@@ -333,7 +324,8 @@ module ActiveVersion
           entry = storage_provider_registry[storage_mode]
           raise ActiveVersion::ConfigurationError, "unknown audit storage mode: #{storage_mode.inspect}" unless entry
 
-          provider = entry.respond_to?(:call) ? entry.call(self, column_name.to_s) : entry
+          name = column_name.is_a?(Symbol) ? column_name.name : column_name.to_s
+          provider = entry.respond_to?(:call) ? entry.call(self, name) : entry
           unless provider.respond_to?(:load) && provider.respond_to?(:dump)
             raise ActiveVersion::ConfigurationError, "storage provider for #{storage_mode.inspect} must respond to #load and #dump"
           end
@@ -357,16 +349,17 @@ module ActiveVersion
           column = columns_hash[column_name.to_s]
           return false unless column
 
-          type = column.type.to_s.downcase
-          type == "json" || type == "jsonb"
+          column.type == :json || column.type == :jsonb
         rescue *ActiveVersion::Runtime.active_record_connection_errors
           false
         end
 
         def audit_column_for(concept)
-          schema = active_version_audit_schema || {}
-          schema_key = :"#{concept}_column"
-          return schema[schema_key].to_sym if schema[schema_key].present?
+          schema = active_version_audit_schema
+          if schema && !schema.empty?
+            configured = schema[:"#{concept}_column"]
+            return configured.to_sym if configured.present?
+          end
 
           case concept
           when :action then ActiveVersion.config.audit_action_column
@@ -393,9 +386,11 @@ module ActiveVersion
         private
 
         def default_storage_provider_registry
+          native = AuditRecord::Serializers::Json.new(native: true).freeze
+          text = AuditRecord::Serializers::Json.new.freeze
           {
             json_column: ->(audit_class, column_name) {
-              AuditRecord::Serializers::Json.new(native: audit_class.native_json_payload_column?(column_name))
+              audit_class.native_json_payload_column?(column_name) ? native : text
             },
             yaml_column: ->(_audit_class, _column_name) { AuditRecord::Serializers::Yaml.new },
             mirror_columns: ->(_audit_class, _column_name) { AuditRecord::Serializers::Identity.new }
@@ -409,53 +404,65 @@ module ActiveVersion
           @audited_classes ||= {}
           @audited_classes[name] ||= Set.new
           @audited_classes[name] << audited_class
+
+          # A destination can load before its source declares a non-primary key.
+          if (@defer_auditable || audited_class.audited_options&.dig(:identity_resolver)) && audited_class.name == source_name.to_s.classify
+            setup_auditable(audited_class)
+          end
         end
+
+        def setup_auditable(source)
+          column = ActiveVersion.column_mapper.column_for(source, :audits, :auditable)
+          return if reflect_on_association(column)
+          return unless column_names.include?("#{column}_id") && column_names.include?("#{column}_type")
+
+          key = source.audited_options&.dig(:identity_resolver) if source.respond_to?(:audited_options)
+          return if key && !source.column_names.include?(key.to_s)
+
+          belongs_to column, polymorphic: true, primary_key: key, optional: ActiveVersion.config.audit_auditable_optional
+        rescue *ActiveVersion::Runtime.active_record_connection_errors => error
+          ActiveVersion.log_debug("Deferred auditable association for #{name}: #{error.class}")
+        end
+        private :setup_auditable
 
         def audited_classes
           @audited_classes ||= {}
           @audited_classes[name] ||= Set.new
         end
 
-        # Initialize serializers for ActiveRecord serialize API (< Rails 8).
-        # Rails 8+ relies on accessor-level serialization methods above.
+        # Validate providers at setup. The accessors own encoding on every Rails
+        # version, including when a model configures its provider after inclusion.
         def initialize_serializers
-          changes_column = audit_column_for(:changes)
-          context_column = audit_column_for(:context)
-          changes_serializer = serializer_for_column(changes_column)
-          context_serializer = serializer_for_column(context_column)
-
-          if ActiveRecord::VERSION::MAJOR >= 8
-            # No-op: ActiveRecord 8 removed serialize API; handled in accessors.
-          elsif ActiveRecord::VERSION::MAJOR >= 7 && ActiveRecord::VERSION::MINOR >= 1
-            serialize changes_column, coder: changes_serializer
-            serialize context_column, coder: context_serializer
-          else
-            serialize changes_column, changes_serializer
-            serialize context_column, context_serializer
-          end
+          serializer_for_column(audit_column_for(:changes))
+          serializer_for_column(audit_column_for(:context))
         end
 
         # Reconstruct attributes from audit history
         def reconstruct_attributes(audits)
-          version_column = audits.first.class.audit_column_for(:version) if audits.any? && audits.first.class.respond_to?(:audit_column_for)
-          audits.each_with_object({}) do |audit, all|
-            all.merge!(audit.new_attributes)
-            all[:audit_version] = audit[version_column || :version]
+          attributes = {}
+          last = nil
+          audits.each do |audit|
+            attributes.merge!(audit.new_attributes)
+            last = audit
           end
+          if last
+            column = last.class.audit_column_for(:version) if last.class.respond_to?(:audit_column_for)
+            attributes[:audit_version] = last[column || :version]
+          end
+          attributes
         end
       end
 
       # Get new attributes from this audit
       def new_attributes
         changes_column = self.class.audit_column_for(:changes)
-        changes = send(changes_column) || {}
-        if changes.is_a?(Hash) && changes.any?
-          changes.each_with_object({}) do |(attr, values), attrs|
-            attrs[attr] = (action_value == "update") ? values.last : values
-          end
-        else
-          structured_audited_attributes
-        end
+        return structured_audited_attributes unless self.class.column_names.include?(changes_column.to_s)
+
+        changes = audited_changes
+        return {} unless changes.is_a?(Hash) && !changes.empty?
+
+        update = action_value == "update"
+        changes.transform_values { |value| (update && value.is_a?(Array) && value.size == 2) ? value.last : value }
       end
 
       def structured_audited_attributes
@@ -472,13 +479,11 @@ module ActiveVersion
 
       # Get old attributes from this audit
       def old_attributes
-        changes_column = self.class.audit_column_for(:changes)
-        changes = send(changes_column) || {}
-        return {} unless changes.is_a?(Hash) && changes.any?
+        changes = audited_changes
+        return {} unless changes.is_a?(Hash)
 
-        changes.each_with_object({}) do |(attr, values), attrs|
-          attrs[attr] = (action_value == "update") ? values.first : nil
-        end
+        update = action_value == "update"
+        changes.transform_values { |value| value.first if update && value.is_a?(Array) && value.size == 2 }
       end
 
       # Get ancestors (all audits before this one)
@@ -500,17 +505,11 @@ module ActiveVersion
 
       # Reconstruct object at this revision
       def revision
-        auditable_column = ActiveVersion.column_mapper.column_for(self.class.source_class, :audits, :auditable)
-        auditable_record = send(auditable_column) if respond_to?(auditable_column)
+        auditable_record = audit_source
         return nil unless auditable_record
 
-        audits = ancestors
-        attributes = self.class.reconstruct_attributes(audits)
-        auditable_record.dup.tap do |revision|
-          revision.assign_attributes(attributes)
-          revision.instance_variable_set(:@new_record, destroyed?)
-          revision.instance_variable_set(:@persisted, !destroyed?)
-        end
+        attributes = self.class.reconstruct_attributes(ancestors)
+        auditable_record.class.revision_with(attributes, id: auditable_record.id)
       rescue ::NameError, ::NoMethodError
         nil
       end

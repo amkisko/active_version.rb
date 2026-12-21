@@ -81,6 +81,10 @@ RSpec.describe "ActiveVersion jsonb audit payload storage", type: :integration d
       expect(key_present).to eq(true)
       expect(audit.audited_changes.key?("user_id")).to eq(true)
 
+      post_class.with_audited_options(max_audits: 1) { post.update!(title: "New") }
+      expect(post.active_audits.map(&:version)).to eq([3])
+      expect(post.audit_revision(version: 3)).to have_attributes(title: "New", user_id: nil)
+
       raise ActiveRecord::Rollback
     end
   ensure

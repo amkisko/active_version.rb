@@ -1,5 +1,3 @@
-require "json"
-
 module ActiveVersion
   module Audits
     module HasAudits
@@ -12,91 +10,41 @@ module ActiveVersion
         def combine_audits_if_needed
           max_audits = evaluate_max_audits
           return unless max_audits && max_audits > 0
-          changes_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :changes)
-          return unless self.class.audit_class.column_names.include?(changes_column.to_s)
+          klass = self.class.audit_class
+          changes = klass.audit_column_for(:changes)
+          return unless klass.column_names.include?(changes.to_s)
 
-          # Keep combining until we're under the limit
-          # This handles cases where multiple combinations are needed
-          max_iterations = 10 # Safety limit to prevent infinite loops
-          iteration = 0
+          identity = active_version_audit_identity_map
+          return if identity.value?(nil)
 
-          loop do
-            iteration += 1
-            break if iteration > max_iterations
-
-            # Clear association cache so the direct audit query below sees SQL updates
-            # from prior combine rounds without reloading the auditable record.
-            if respond_to?(:association) && association_cached?(:audits)
-              association(:audits).reset
-            end
-
-            auditable_type = audited_options[:class_name] || self.class.polymorphic_name
-            auditable_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :auditable)
-            version_column = ActiveVersion.column_mapper.column_for(self.class, :audits, :version)
-            audit_klass = combiner_audit_klass
-            break unless audit_klass
-
-            active_scope = active_audits_scope_for_combiner(
-              audit_klass,
-              auditable_type,
-              auditable_column,
-              version_column,
-              changes_column
-            )
-
-            audits_count = active_scope.count
-            break if audits_count <= max_audits
-
-            # Calculate how many extra audits we have
-            extra_count = audits_count - max_audits
-
-            # Get the oldest active audits to combine (first extra_count + 1)
-            # The +1 is because we'll merge into the last one in this set
-            audits_to_combine = active_scope
-              .limit(extra_count + 1)
-              .to_a
-              .reject { |audit| combined_audit_record?(audit, changes_column) }
-              .first(extra_count + 1)
-
-            # Safety check to prevent infinite loops
-            break if audits_to_combine.empty? || audits_to_combine.length <= 1
-
-            # Combine them (this will merge into the last audit and mark older ones as combined)
-            combine_audits(audits_to_combine)
-          end
-        end
-
-        def combiner_audit_klass
-          audit_klass =
-            if self.class.reflect_on_association(:audits)
-              association(:audits).klass
+          scope = klass.where(identity.merge("#{klass.audit_column_for(:auditable)}_type" => active_version_auditable_type))
+          version = klass.audit_column_for(:version)
+          ordered = scope.reorder(version => :desc)
+          rows = if comparable_audit_json?(klass, changes)
+            active = if klass.native_json_payload_column?(changes)
+              column = klass.connection.quote_column_name(changes)
+              ordered.where("CAST(#{column} AS TEXT) <> ?", "{}")
             else
-              self.class.audit_class
+              ordered.where.not(changes => ["", "{}"])
             end
-          if audit_klass.nil? && self.class.respond_to?(:resolve_audit_class_option, true)
-            audit_klass = self.class.send(:resolve_audit_class_option, audited_options[:as])
-          end
-          audit_klass
-        end
-
-        def active_audits_scope_for_combiner(audit_klass, auditable_type, auditable_column, version_column, changes_column)
-          audit_klass
-            .where({"#{auditable_column}_type" => auditable_type}.merge(active_version_audit_identity_map))
-            .where.not(changes_column => nil)
-            .where.not(changes_column => "")
-            .where.not(changes_column => "{}")
-            .order(version_column => :asc)
-        end
-
-        def combined_audit_record?(audit, changes_column)
-          raw_changes = audit.read_attribute(changes_column)
-
-          if raw_changes.is_a?(String) && raw_changes.strip == "{}"
-            true
+            active.offset(max_audits - 1).to_a
           else
-            changes = audit.audited_changes
-            changes.nil? || (changes.is_a?(Hash) && changes.empty?) || (changes.is_a?(String) && changes.strip.empty?)
+            # Randomized encodings have no stable empty marker. Decode before
+            # counting retained events, even when that requires a full scan.
+            ordered.to_a.reject { |row| row.audited_changes == {} }.drop(max_audits - 1)
           end
+          combine_audits(scope, rows.reverse!, changes, version)
+        end
+
+        def comparable_audit_json?(klass, changes)
+          return false unless klass.serializer_for_column(changes).instance_of?(AuditRecord::Serializers::Json)
+
+          type = klass.type_for_attribute(changes.to_s)
+          return true if type.instance_of?(ActiveRecord::Type::Text) || type.instance_of?(ActiveRecord::Type::String)
+          return true if type.instance_of?(ActiveRecord::Type::Json)
+
+          defined?(ActiveRecord::ConnectionAdapters::PostgreSQL::OID::Jsonb) &&
+            type.instance_of?(ActiveRecord::ConnectionAdapters::PostgreSQL::OID::Jsonb)
         end
 
         def evaluate_max_audits
@@ -117,107 +65,57 @@ module ActiveVersion
           Integer(max_audits).abs if max_audits
         end
 
-        def combine_audits(audits_to_combine)
-          return if audits_to_combine.empty?
+        def combine_audits(scope, rows, changes, version)
+          return unless rows.size > 1
 
-          # Ensure we have an array (might be a relation or array)
-          audits_array = audits_to_combine.is_a?(Array) ? audits_to_combine : audits_to_combine.to_a
-          return if audits_array.empty?
-
-          combine_target = audits_array.last
-          audit_class = combine_target.class
-          version_column = ActiveVersion.column_mapper.column_for(combine_target.class.source_class, :audits, :version)
-          changes_column = ActiveVersion.column_mapper.column_for(combine_target.class.source_class, :audits, :changes)
-          return unless audit_class.column_names.include?(changes_column.to_s)
-          context_column = ActiveVersion.column_mapper.column_for(combine_target.class.source_class, :audits, :context)
-
-          # Get changes from each audit - use read_attribute to get raw JSON, then parse
-          all_changes = audits_array.map do |a|
-            value = a.read_attribute(changes_column)
-            # Parse JSON if it's a string
-            if value.is_a?(String)
-              begin
-                JSON.parse(value)
-              rescue JSON::ParserError
-                {}
-              end
-            else
-              value || {}
+          klass = scope.klass
+          target = rows.last
+          action = klass.audit_column_for(:action)
+          context = klass.audit_column_for(:context)
+          has_context = klass.column_names.include?(context.to_s)
+          attributes = {}
+          metadata = {}
+          rows.each do |row|
+            payload = row.audited_changes
+            # Never clear a row we cannot reconstruct.
+            return false unless payload.is_a?(Hash) && payload.any?
+            if has_context && !row[context].nil?
+              details = row.audited_context
+              return false unless details.is_a?(Hash)
+              metadata.merge!(details)
             end
-          end
 
-          # Merge all changes
-          combined_changes = all_changes.reduce({}) { |acc, changes| acc.merge(changes) }
-
-          # Get contexts from each audit
-          all_contexts = audits_array.map do |a|
-            value = a.read_attribute(context_column)
-            if value.is_a?(String)
-              begin
-                JSON.parse(value)
-              rescue JSON::ParserError
-                {}
-              end
-            else
-              value || {}
+            if target[action] == "update" && row[action] != "update"
+              # A snapshot value can itself be a two-element array.
+              payload = payload.transform_values { |value| [nil, value] }
+            elsif target[action] != "update" && row[action] == "update"
+              payload = row.new_attributes
             end
-          end.compact
-
-          # Merge contexts
-          combined_context = all_contexts.reduce({}) { |acc, ctx| acc.merge(ctx) } if all_contexts.any?
-
-          combine_target_version = combine_target.read_attribute(version_column)
-
-          # Update combine target and mark old audits as combined (no deletion - safer for audit logs)
-          audits_to_mark_combined = audits_array[0..-2] # All except the target
-
-          # Update combine target with merged changes using raw SQL to bypass readonly
-          conn = audit_class.connection
-          table_name = audit_class.table_name
-          updates = []
-          enc_changes = ActiveVersion.json_encode(combined_changes)
-          updates << "#{conn.quote_column_name(changes_column)} = #{conn.quote(enc_changes)}"
-          if combined_context.any?
-            enc_ctx = ActiveVersion.json_encode(combined_context)
-            updates << "#{conn.quote_column_name(context_column)} = #{conn.quote(enc_ctx)}"
-          end
-          target_id = conn.quote(combine_target.read_attribute(:id))
-          sql = "UPDATE #{conn.quote_table_name(table_name)} SET #{updates.join(", ")} WHERE id = #{target_id}"
-          conn.execute(sql)
-
-          # Mark old audits as combined (no deletion - safer for audit logs)
-          if audits_to_mark_combined.any?
-            comment_column = ActiveVersion.column_mapper.column_for(combine_target.class.source_class, :audits, :comment)
-            combined_comment = "[COMBINED] This audit was merged into version #{combine_target_version}"
-
-            # Use direct SQL update to bypass readonly enforcement and ensure updates work
-            audit_ids = audits_to_mark_combined.map { |a| a.read_attribute(:id) }
-
-            if audit_ids.any?
-              # Use raw SQL with proper escaping to bypass ActiveRecord's readonly checks
-              conn = audit_class.connection
-              table_name = audit_class.table_name
-              empty_json_str = ActiveVersion.json_encode({})
-              empty_json = conn.quote(empty_json_str)
-              quoted_comment = conn.quote(combined_comment)
-
-              # Update all audits in a single SQL statement for efficiency
-              id_list = audit_ids.map { |id| conn.quote(id) }.join(",")
-              sql = "UPDATE #{conn.quote_table_name(table_name)} SET #{conn.quote_column_name(changes_column)} = #{empty_json}, #{conn.quote_column_name(comment_column)} = #{quoted_comment} WHERE id IN (#{id_list})"
-
-              # Execute the update
-              conn.execute(sql)
-            end
+            attributes.merge!(payload)
           end
 
-          # Clear association cache to ensure fresh data is loaded after updates
-          if respond_to?(:association) && association_cached?(:audits)
-            association(:audits).reset
+          options = audited_options
+          attributes = filter_audit_columns(attributes, options)
+          attributes = redact_values(attributes, options, pairs: target[action] == "update")
+          return if attributes.empty?
+
+          updates = {changes => klass.serialize_audit_payload(attributes, column_name: changes)}
+          updates[context] = klass.serialize_audit_payload(metadata, column_name: context) if metadata.any?
+
+          marker = {changes => klass.serialize_audit_payload({}, column_name: changes)}
+          comment = klass.audit_column_for(:comment)
+          if klass.column_names.include?(comment.to_s)
+            marker[comment] = "[COMBINED] This audit was merged into version #{target[version]}"
           end
-          begin
-            audits.reset
-          rescue NoMethodError
-            nil
+          versions = rows.pluck(version)
+          versions.pop
+          # A caller can keep the inserted audit when compaction errors are logged or silenced.
+          klass.transaction(requires_new: true) do
+            updated = scope.where(version => target[version]).update_all(updates)
+            raise ActiveRecord::StaleObjectError.new(target, "combine") unless updated == 1
+
+            marked = scope.where(version => versions).update_all(marker)
+            raise ActiveRecord::StaleObjectError.new(target, "combine") unless marked == versions.size
           end
         end
       end

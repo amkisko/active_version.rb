@@ -129,21 +129,15 @@ module ActiveVersion
       module ClassMethods
         # Scope for translated attribute
         def scope_for_translated_attribute(attribute_name, value, locale: I18n.locale)
-          foreign_key = if translation_class.respond_to?(:source_foreign_key)
-            translation_class.source_foreign_key
-          else
-            "#{name.underscore}_id"
+          return none unless Translations.valid_locale?(locale)
+          resolver = translation_class.active_version_translation_schema[:identity_resolver] || translation_options[:identity_resolver]
+          if resolver.is_a?(Proc)
+            raise ConfigurationError, "Translated scopes require source key columns"
           end
-          identity_columns = Array(foreign_key).map(&:to_s)
-          scope = translation_class.where(locale: locale).where(attribute_name => value)
 
-          if identity_columns.one?
-            ids = scope.select(identity_columns.first)
-            where(id: ids)
-          else
-            ids = scope.pluck(*identity_columns)
-            where(primary_key => ids)
-          end
+          table = translation_class.table_name
+          joins(:translations).where(table => {translation_class.locale_column_name => locale})
+            .where(table => {attribute_name => value})
         end
 
         # Auto-generate scopes for translated attributes
@@ -154,6 +148,8 @@ module ActiveVersion
             end
 
             define_singleton_method(:"find_by_translated_#{attribute_name}") do |value, locale: I18n.locale|
+              next unless Translations.valid_locale?(locale)
+
               scope_for_translated_attribute(attribute_name, value, locale: locale)
                 .first || find_by(attribute_name => value)
             end
@@ -164,6 +160,7 @@ module ActiveVersion
         def translated_copies(*attribute_names)
           define_method(:copy_values_from_translation) do
             attribute_names.each do |attribute_name|
+              next unless has_attribute?(attribute_name)
               if respond_to?(:will_save_change_to_attribute?) && will_save_change_to_attribute?(attribute_name)
                 next
               end
@@ -173,7 +170,6 @@ module ActiveVersion
               next if self[attribute_name].present?
 
               value = translate(attribute_name, locale: I18n.default_locale).presence
-              value ||= translations.first&.send(attribute_name)
               self[attribute_name] = value if value.present?
             end
           end
@@ -182,101 +178,70 @@ module ActiveVersion
 
       # Translate an attribute to a specific locale
       def translate(attr_name, locale: nil, presence_check: nil, fallback: true)
-        locale ||= I18n.locale
-        locale_column = ActiveVersion.column_mapper.column_for(self.class, :translations, :locale)
-        # Ensure the column exists in the translation class, fallback to default if not
-        translation_class = self.class.translation_class
-        unless translation_class.column_names.include?(locale_column.to_s)
-          locale_column = ActiveVersion.config.translation_locale_column
-        end
+        locale = I18n.locale if locale.nil?
+        return unless Translations.valid_locale?(locale)
+        return unless self.class.translation_class.attribute_types.key?(attr_name.to_s) || has_attribute?(attr_name)
 
-        translation_records = if persisted?
-          translation_class.where(active_version_translation_identity_map)
-        else
-          translations
-        end
+        requested = translation(locale: locale)
+        return requested[attr_name] if requested&.attr_present_for_locale?(locale, attr_name, presence_check)
+        return unless fallback
 
-        # Find translation for requested locale
-        translation = translation_records.find do |t|
-          t.send(locale_column) == locale &&
-            t.attr_present_for_locale?(locale, attr_name, presence_check)
-        end
-
-        return translation&.send(attr_name) if translation
-
-        # Fallback chain
-        if fallback
-          # Try default locale
-          translation = translation_records.find do |t|
-            t.send(locale_column) == I18n.default_locale &&
-              t.attr_present_for_locale?(I18n.default_locale, attr_name, presence_check)
-          end
-          if translation
-            ActiveVersion::Instrumentation.instrument_translation_fallback_used(
-              self,
-              attr: attr_name,
-              requested_locale: locale,
-              resolved_locale: I18n.default_locale
-            )
-            return translation.send(attr_name)
-          end
-
-          # Try any translation
-          translation = translation_records.first
-          if translation
-            ActiveVersion::Instrumentation.instrument_translation_fallback_used(
-              self,
-              attr: attr_name,
-              requested_locale: locale,
-              resolved_locale: translation.send(locale_column)
-            )
-            return translation.send(attr_name)
-          end
-
-          # Try source record
-          if respond_to?(attr_name)
-            ActiveVersion::Instrumentation.instrument_translation_fallback_used(
-              self,
-              attr: attr_name,
-              requested_locale: locale,
-              resolved_locale: :source
-            )
-            return send(attr_name)
+        default = I18n.default_locale
+        copy = translation(locale: default) unless default.to_s == locale.to_s
+        unless copy&.attr_present_for_locale?(default, attr_name, presence_check)
+          copy = translation_candidates(except: [locale.to_s, default.to_s]).find do |candidate|
+            language = candidate[candidate.class.locale_column_name]
+            candidate.attr_present_for_locale?(language, attr_name, presence_check)
           end
         end
+        return unless copy || has_attribute?(attr_name)
 
-        nil
+        ActiveVersion::Instrumentation.instrument_translation_fallback_used(
+          self, attr: attr_name, requested_locale: locale,
+          resolved_locale: copy ? copy[copy.class.locale_column_name] : :source
+        )
+        (copy || self)[attr_name]
       end
 
-      # Get translation record for a locale
       def translation(locale: nil)
-        locale ||= I18n.locale
-        locale_column = ActiveVersion.column_mapper.column_for(self.class, :translations, :locale)
-        # Ensure the column exists in the translation class, fallback to default if not
-        translation_class = self.class.translation_class
-        unless translation_class.column_names.include?(locale_column.to_s)
-          locale_column = ActiveVersion.config.translation_locale_column
-        end
-        # First try in-memory association
-        result = translations.find { |t| t.send(locale_column) == locale }
-        return result if result
+        locale = I18n.locale if locale.nil?
+        return unless Translations.valid_locale?(locale)
 
-        # If not found in memory, query database (in case translation was just created)
-        return nil unless persisted?
-        translation_class.where(
-          active_version_translation_identity_map.merge(locale_column => locale)
-        ).first
+        translation_candidates(locale: locale).first
       end
+
+      def translation_candidates(locale: nil, except: [])
+        return enum_for(__method__, locale: locale, except: except) unless block_given?
+
+        klass = self.class.translation_class
+        column = klass.locale_column_name
+        identity = active_version_translation_identity_map
+        pending = association(:translations).target.select(&:changed_for_autosave?)
+        pending.each do |row|
+          next if row.marked_for_destruction? || !identity.all? { |key, value| row[key] == value }
+          language = row[column].to_s
+          next if locale && language != locale.to_s
+          next if except.include?(language)
+
+          yield row
+        end
+        return unless persisted?
+
+        if locale
+          row = klass.find_by(identity.merge(column => locale))
+          yield row if row && !pending.include?(row)
+        else
+          klass.where(identity).where.not(column => except).find_each(batch_size: 32) do |row|
+            yield row unless pending.include?(row)
+          end
+        end
+      end
+      private :translation_candidates
 
       # Update default translation after create
       def update_default_translation
-        locale_column = ActiveVersion.column_mapper.column_for(self.class, :translations, :locale)
-        # Ensure the column exists in the translation class
         translation_class = self.class.translation_class
-        unless translation_class.column_names.include?(locale_column.to_s)
-          # Fall back to default if custom column doesn't exist
-          locale_column = ActiveVersion.config.translation_locale_column
-        end
+        locale_column = translation_class.locale_column_name
         translation = translation_class.find_or_initialize_by(
           active_version_translation_identity_map.merge(locale_column => I18n.default_locale)
         )
@@ -295,30 +260,20 @@ module ActiveVersion
             )
           )
         )
-        translation.save
+        translation.save!
         translations.reset
       end
-
-      private
-
-      public
 
       def active_version_translation_identity_map
         columns = translation_identity_columns
         values = active_version_translation_identity_values
 
-        case values
-        when Hash
-          values.transform_keys(&:to_s).slice(*columns)
-        when Array
-          columns.zip(values).to_h
-        else
-          {columns.first => values}
-        end
+        ActiveVersion::Identity.resolve(columns, values)
       end
 
       def active_version_translation_identity_values
-        resolver = self.class.translation_options && self.class.translation_options[:identity_resolver]
+        resolver = self.class.translation_class.active_version_translation_schema[:identity_resolver] ||
+          self.class.translation_options&.[](:identity_resolver)
         return default_translation_identity_values if resolver.nil?
 
         case resolver

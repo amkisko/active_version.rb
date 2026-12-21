@@ -12,15 +12,13 @@ module ActiveVersion
           begin
             source_class = self.class.source_class
             version_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :version)
+            return unless self[version_column].nil?
             auditable_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :auditable)
           rescue NameError
             version_column = ActiveVersion.config.audit_version_column
+            return unless self[version_column].nil?
             auditable_column = ActiveVersion.config.audit_auditable_column
           end
-
-          # Skip if version is already set (e.g., from audit_writer)
-          # Version should always be a positive integer when set, so check if it's not nil
-          return if !self[version_column].nil?
 
           type_column = auditable_column.to_s.end_with?("_type") ? auditable_column.to_s : "#{auditable_column}_type"
           identity_columns = source_identity_columns(auditable_column)
@@ -106,49 +104,33 @@ module ActiveVersion
           # This callback ensures it's set if it wasn't set during creation
           return if self[context_column].present?
 
-          # Fallback: use global context if no context was set
-          global_context = ActiveVersion.context || {}
-          self[context_column] = global_context if global_context.any?
+          context = ActiveVersion::Audits.context
+          self.audited_context = context if context.any?
         end
 
         def instrument_audit_created
-          auditable_column = ActiveVersion.column_mapper.column_for(self.class.source_class, :audits, :auditable)
-          auditable_record = nil
+          ActiveVersion::Instrumentation.instrument_audit_created(self) { audit_source }
+        end
 
-          if respond_to?(auditable_column)
-            auditable_record = send(auditable_column)
-          end
+        def audit_source
+          source = self.class.source_class
+          options = source.audited_options
+          return unless options
+          column = ActiveVersion.column_mapper.column_for(source, :audits, :auditable)
+          return unless self["#{column}_type"] == (options[:class_name] || source.polymorphic_name)
 
-          # If association didn't return a record, try to load it directly
-          unless auditable_record
-            type_column = auditable_column.to_s.end_with?("_type") ? auditable_column.to_s : "#{auditable_column}_type"
-            identity_columns = source_identity_columns(auditable_column)
-            identity_map = source_identity_map_for_lookup(identity_columns, auditable_column)
-            auditable_type_value = self[type_column]
+          # A callable identity has no general inverse. Never guess a primary key.
+          resolver = options[:identity_resolver] || source.primary_key
+          return if resolver.is_a?(Proc)
 
-            if identity_map.values.none?(&:nil?) && auditable_type_value
-              # Handle dynamically created classes
-              if auditable_type_value.nil?
-                # Try superclass for dynamically created classes
-                source_class = self.class.source_class
-                auditable_type_value = source_class.superclass&.name if source_class.superclass
-              end
+          keys = Array(resolver).map(&:to_s)
+          return unless (keys - source.column_names).empty?
 
-              if auditable_type_value
-                auditable_klass = auditable_type_value.constantize
-                auditable_record = if identity_map.size > 1
-                  auditable_klass.find_by(identity_map)
-                else
-                  auditable_klass.find_by(id: identity_map.values.first)
-                end
-              end
-            end
-          end
-
-          ActiveVersion::Instrumentation.instrument_audit_created(self, auditable_record)
-        rescue ::NameError, ::NoMethodError, ActiveRecord::RecordNotFound
-          # Association not set up yet or record not found, still instrument with nil
-          ActiveVersion::Instrumentation.instrument_audit_created(self, nil)
+          values = source_identity_columns(column).map { |key| self[key] }
+          identity = ActiveVersion::Identity.map(keys, values)
+          source.find_by(identity) if identity && !identity.value?(nil)
+        rescue NameError, ActiveRecord::RecordNotFound
+          nil
         end
 
         def source_identity_columns(auditable_column)
@@ -156,23 +138,6 @@ module ActiveVersion
             self.class.source_identity_columns
           end
           Array(configured.presence || "#{auditable_column}_id").map(&:to_s)
-        end
-
-        def source_identity_map_for_lookup(identity_columns, auditable_column)
-          prefix = "#{auditable_column}_"
-
-          identity_columns.index_with do |column|
-            self[column]
-          end.each_with_object({}) do |(column, value), acc|
-            source_column = if column == "#{auditable_column}_id"
-              "id"
-            elsif column.start_with?(prefix)
-              column.delete_prefix(prefix)
-            else
-              column
-            end
-            acc[source_column] = value
-          end
         end
       end
     end
