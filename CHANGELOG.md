@@ -1,6 +1,6 @@
 # CHANGELOG
 
-## Unreleased
+## 2.2.1 (2026-12-21)
 
 - Record the parent selected by `associated_with` in callbacks, generated SQL and audit batches. Include related events in `own_and_associated_audits` when the parent columns have custom names.
 - Write audits to tables with only `created_at` and skip optional metadata when its columns are absent.
