@@ -1,5 +1,9 @@
 # CHANGELOG
 
+## 2.2.2 (2026-12-31)
+
+- Restore direct reads and preloading of `auditable` when several models share a default audit class. Support the same lookups when `as:` names an audit class that does not follow the model naming convention.
+
 ## 2.2.1 (2026-12-21)
 
 - Record the parent selected by `associated_with` in callbacks, generated SQL and audit batches. Include related events in `own_and_associated_audits` when the parent columns have custom names.

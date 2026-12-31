@@ -148,6 +148,38 @@ class PostTranslation < ApplicationRecord
 end
 ```
 
+#### Share one audit table across models
+
+If several models write to the same `audits` table, define one audit class and set it as the default. The table must have the polymorphic columns `auditable_type` and `auditable_id` for the standard association.
+
+```ruby
+# config/initializers/active_version.rb
+ActiveVersion.configure do |config|
+  config.default_audit_class = "Audit"
+end
+
+# app/models/audit.rb
+class Audit < ApplicationRecord
+  include ActiveVersion::Audits::AuditRecord
+end
+
+# app/models/article.rb
+class Article < ApplicationRecord
+  has_audits
+end
+
+# app/models/draft.rb
+class Draft < ApplicationRecord
+  has_audits
+end
+```
+
+ActiveVersion uses the default when it finds no model-specific audit class. To select the shared class explicitly, use `has_audits as: Audit`.
+
+The first model to register sets up the shared association. Models that share it must use compatible keys. Set `config.audit_auditable_optional = true` before loading the models if audits may have no matching record. ActiveVersion preserves an existing `belongs_to :auditable` declaration.
+
+After the models load, use `audit.auditable` for a single row or `Audit.order(id: :desc).limit(50).preload(:auditable)` for a page. When upgrading, remove any duplicate association declaration you added solely to restore these lookups and verify both paths with persisted rows.
+
 ### 7. (Optional) Configure the initializer
 
 Edit `config/initializers/active_version.rb` to:

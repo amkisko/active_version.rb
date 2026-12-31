@@ -134,8 +134,7 @@ module ActiveVersion
           end
 
           begin
-            @defer_auditable = !source_class.respond_to?(:audited_options) || !source_class.audited_options
-            setup_auditable(source_class) unless @defer_auditable
+            setup_auditable(source_class) if source_class.respond_to?(:audited_options) && source_class.audited_options
 
             # Set up user association (if configured)
             user_column = ActiveVersion.column_mapper.column_for(source_class, :audits, :user)
@@ -397,15 +396,11 @@ module ActiveVersion
       module ClassMethods
         # Track which models use this audit class
         def add_audited_class(audited_class)
-          @audited_classes ||= {}
-          @audited_classes[name] ||= Set.new
-          @audited_classes[name] << audited_class
-          setup_associated
-
-          # A destination can load before its source declares a non-primary key.
-          if (@defer_auditable || audited_class.audited_options&.dig(:identity_resolver)) && audited_class.name == source_name.to_s.classify
+          if audited_classes.empty?
+            setup_associated
             setup_auditable(audited_class)
           end
+          audited_classes << audited_class
         end
 
         def setup_associated
@@ -420,7 +415,7 @@ module ActiveVersion
         def setup_auditable(source)
           column = ActiveVersion.column_mapper.column_for(source, :audits, :auditable)
           return if reflect_on_association(column)
-          return unless column_names.include?("#{column}_id") && column_names.include?("#{column}_type")
+          return unless columns_hash.key?("#{column}_id") && columns_hash.key?("#{column}_type")
 
           key = source.audited_options&.dig(:identity_resolver) if source.respond_to?(:audited_options)
           return if key && !source.column_names.include?(key.to_s)
