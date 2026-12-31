@@ -6,7 +6,7 @@ Read `references/selection-and-alteration.md` for prefer/reject rules and altera
 
 ## Voice and prose
 
-Evidence-first. List exact commands, queries, and URLs consulted. Never claim advisories are clean, versions current, or maintainers healthy without gathered evidence.
+Evidence-first. List exact commands, queries, and URLs consulted. Never claim advisories are clean, versions current, or maintenance active without gathered evidence.
 
 - no drive-by dependency hunts when the task is unrelated;
 - separate hot-path findings from dev-only lag;
@@ -45,7 +45,7 @@ Adapt names; concepts are universal.
 - dependency graph of the upstream package - what it pulls in; overlap with your graph;
 - maintainer identity - authors, org membership, overlap across your hot-path packages (trusted cluster vs lone maintainer);
 - license and export metadata - SPDX, COPYING, patent or export notices when relevant;
-- automation config in the consumer repo - CI advisory gates, dependabot ecosystems, dead bot targets.
+- automation config in the consumer repo - CI advisory gates, dependabot ecosystems, update targets with no manifest.
 
 ### Recon actions by tier
 
@@ -79,7 +79,7 @@ For each hot-path package audited, report:
 - open issues and open pull requests (counts);
 - adoption metric when available;
 - maintainer cluster note (who else in your graph they align with);
-- watch / healthy / concern classification with confidence;
+- watch / expected / concern classification with confidence;
 - links or identifiers for sources consulted.
 
 ## Pass 1 - Security assessment
@@ -120,12 +120,12 @@ Goal: combine OSINT signals into actionable watch items before they become secur
 
 Synthesize recon data; do not re-query blindly. Heuristics (inferential; state confidence):
 
-- Last commit / push - healthy: within ~90 days on hot-path deps; watch: over ~180 days with open security-relevant issues
-- Registry publish vs upstream tag - healthy: publish date recent; watch: active commits but no publish in ~12 months
-- Open issues per star - healthy: under ~5% on small repos; watch: over ~10% with slow merge rate
-- Open PR backlog - healthy: low or steady merge; watch: large backlog on a small repo
-- Downloads / dependents - healthy: high or clear niche; watch: micro-package on hot path with low adoption
-- Maintainer cluster - healthy: same trusted group as existing stack; watch: lone maintainer for critical protocol piece
+- Last commit / push - expected: within ~90 days on hot-path deps; watch: over ~180 days with open security-relevant issues
+- Registry publish vs upstream tag - expected: publish date recent; watch: active commits but no publish in ~12 months
+- Open issues per star - expected: under ~5% on small repos; watch: over ~10% with slow merge rate
+- Open PR backlog - expected: low or steady merge; watch: large backlog on a small repo
+- Downloads / dependents - expected: high or clear niche; watch: micro-package on hot path with low adoption
+- Maintainer cluster - expected: same trusted group as existing stack; watch: lone maintainer for critical protocol piece
 
 Also confirm:
 
@@ -217,4 +217,4 @@ During implementation work, keep unconfirmed signals and open disposition work u
 
 ## Ignore
 
-Dev-only minor lag on linters and test helpers when security signals are assessed and runtime is current. Style preferences about package managers. Maintainer intent without issue, commit, release, or registry evidence. Treating a single advisory scan as a complete audit when the user asked for full dependency health.
+Dev-only minor lag on linters and test helpers when security signals are assessed and runtime is current. Style preferences about package managers. Maintainer intent without issue, commit, release, or registry evidence. Treating a single advisory scan as a complete audit when the user asked for a full dependency review.

@@ -10,25 +10,22 @@ To change shared guidance, update `Prayfile` and run `pray install`.
 <!-- pray:ae5d334a -->
 
 <!-- pray:9068e4a2 -->
-- when fixing or refactoring code (or audit remediation after a fix request), add or update tests first to expose the current bug/regression path (or missing contract), then implement the fix, then run focused and broader checks, and do not ship behavior changes without proving before/after via specs;
-- test only executable logic and user-facing behavior; tests should affect coverage metrics;
-- avoid tests that only assert implementation details; avoid file/page content/ordering/regex assertions; avoid duplicating tests;
-- user interface texts should never mention implementation technical details;
-- prefer files around <=150 LOC when cohesion allows; split only when it improves ownership, readability, and reviewability;
-- do not use abbreviations or short names unless they are very common;
-- avoid explanatory comments, but allow intent comments for non-obvious constraints, invariants, concurrency edges, or external contract requirements;
-- readability, structure, and clarity are product qualities;
-- pull request description answers what problem is solved, why it matters, how the solution works, and relevant context; non-trivial changes include reproduction steps or a changelog entry with intent;
-- pull request checklist: changelog entry with intent or reproduction steps when relevant, test coverage, and quality checks done;
-- follow docs-conventions for docs timestamp-tree filenames and layout;
-- report completed actions only with observed evidence; validation output must list exact commands run and observed results;
-- ignore style-only dust unless it harms correctness, operability, maintainability, or auditability under realistic load;
-- sibling files and executable checks beat shared defaults; mixed styles stay a split until a path boundary explains both;
-- fix the cause of a race, not a retry around it; prefer positive names; compute at write when a read cannot paginate; do not change production design only so tests can reach it;
-- if process state and local cache files are both cleared, name what must be rebuilt and from which durable source;
-- side effects read committed state from a cursor; they are not steps of the write;
-- on a store or network hot path, name the expensive unit and keep a before-and-after budget;
-- after changing a published number, identifier, or contract field, search dependents and mark them stale or update them; when a published identifier shape changes, search path helpers that pass a string id, not only those that pass a record.
+- Trace the affected path through callers, implementation, tests and contract documentation before changing code.
+- Identify the cause before proposing a fix. Preserve the failing scenario. Do not weaken tests, fixtures or coverage requirements to hide a failure.
+- Before a fix or refactor, prove the failure or current contract with a test. Prefer extending a representative test when coverage is missing. Add a new case if needed. Rerun the same test after the change, then run focused and broader checks. Require before-and-after evidence for behavior changes.
+- Test executable logic and user-visible behavior. Tests should contribute to coverage. Avoid duplicate tests and implementation details. Check file or page content and ordering only when the output itself is the contract.
+- Keep implementation details out of UI text. Use clear, positive names and only common abbreviations.
+- Prefer files of about 150 lines or fewer when cohesive. Split only to clarify responsibilities or simplify reading and review.
+- Use comments for non-obvious intent, constraints, invariants, concurrency or external contracts.
+- In pull requests, explain the problem, impact, approach, context, test coverage and checks. For non-trivial changes, include reproduction steps or a changelog entry with intent.
+- Follow `docs-conventions` for timestamped records. Report completed actions only from observed evidence. List exact validation commands and results.
+- Ignore style differences unless they affect correctness, operation, maintenance or auditability under realistic load.
+- Prefer sibling files and executable checks over shared defaults. Preserve mixed conventions until a path boundary explains them.
+- Fix the cause of a race. A retry can conceal it. Do not change production design solely for test access.
+- If process state and local caches are cleared, name what to rebuild and from which durable source.
+- Run side effects from a cursor over committed state, outside the write. Compute at write time when a read cannot paginate.
+- On a storage or network hot path, name the expensive operation and compare costs against the budget before and after.
+- When a published number, identifier or contract field changes, update dependents or mark them stale. For identifier shape changes, check path helpers that take a string ID as well as a record.
 <!-- pray:9068e4a2 -->
 
 <!-- pray:781b7711 -->
@@ -91,22 +88,13 @@ For proactive selection, alteration, and audit rules, use `dependency-policy` an
 <!-- pray:3ac5d6ce -->
 ## Dependency policy
 
-Rules for adding, changing, or removing third-party packages. Apply across languages. Names vary by ecosystem; concepts do not.
+Before adding a third-party package, check the standard library, framework and installed dependencies. Add a package only for an unmet requirement with tests that demonstrate the behavior.
 
-Terminology:
+When a change removes the last use of a direct dependency, check runtime, build, test, configuration and platform-specific uses. If none remain, remove its manifest entry and refresh applicable lockfiles in the same change.
 
-- package manifest - declares intent (`gemspec`, `package.json`, `Cargo.toml`, `mix.exs`, etc.)
-- lockfile - pins the resolved graph CI and developers install
-- registry - published versions consumers resolve (`RubyGems`, `npm`, `crates.io`, `Hex`, etc.)
-- hot path - code on the security, auth, crypto, IO, or request/response boundary users rely on
+A manifest declares dependencies. A lockfile records the resolved graph. A registry distributes packages. Hot paths include security, authentication, cryptography, IO and request handling.
 
-Stop until one of these applies before adding a dependency:
-
-- stdlib or the framework for this tree already covers it;
-- an installed transitive dependency already covers it without a second library for the same job;
-- the feature needs a new package and tests will prove behavior.
-
-Run dependency-audit for direct dependency changes, graph audits, releases with hot-path package changes, and plausible dependency vulnerability or exploitation signals found during ordinary work. Keep the evidence and assessment in the live-work or dependency record. Full audit and upgrade/remove/replace/absorb asks use the skill disposition sweep, record contract, and hardening handoff.
+Run `dependency-audit` for direct dependency changes, graph audits, releases with hot-path package changes and plausible signs of a vulnerability or exploitation. Record evidence and assessment in the issue or dependency record. For full audits or requests to upgrade, remove, replace or absorb packages, follow the skill for dispositions, records and hardening.
 
 On resolved lockfile graph or runtime-pin upgrades (automated or human), map upstream changelog or release notes to this tree's usage, then gather before/after resource samples for install or graph storage, resident memory, CPU or a stated proxy, and shipped bundle or image size when the product ships bytes. Use isolated checkouts and the same consumer-owned measure commands on both revisions. Report the comparison; write to a change request only when authorized. Cheaper or smaller without comparable samples is inference. Absolute ship-path ceilings stay in `delivery-budgets`. When measured load shows a dependency no longer meets named requirements, reassess replace, remove, or narrow first-party work through dependency-audit before custom code.
 
@@ -140,43 +128,24 @@ Related: `docs-conventions` names `usr/scripts` for maintainer scripts run from 
 <!-- pray:bf7304a6 -->
 ## Minimal implementation
 
-Efficient means the smallest correct change that still respects `efficiency-priorities`: measured hot-path performance and resource budgets beat code size.
+Confirm the need and check existing code, standard libraries, frameworks and installed dependencies first. Choose the smallest readable change that meets correctness, security and measured resource and performance requirements. Follow `efficiency-priorities`.
 
-Before writing code, stop at each step until one applies:
-- does the feature need to exist at all (YAGNI)?
-- does the language stdlib or framework for this tree already cover it?
-- does an existing implementation or dependency already solve it?
-- can the change be one line; if so, make it one line?
-- only then write the minimum code that works.
+- Match the directory's language and structure. Avoid parallel patterns and unrequested layers.
+- Give each invariant one authoritative implementation with the code that controls the underlying data and decisions.
+- If callers need extra flags, fabricated values or bypasses, check which distinction the domain model omits.
+- After validation, use parsed domain values for decisions. Retain the raw representation where its exact form is part of the contract.
+- Introduce an abstraction for a concrete variation among current uses or to isolate a changing external contract. Name what varies.
+- Require a current use and a defined contract for public additions. Remove unused methods, adapters and forwarding layers once supported callers and rollback requirements permit.
+- For an unproven approach, run a small feasibility check before implementation. Record the measurement or failure. Document deliberate limits and the conditions for revisiting them.
+- Preserve requested behavior, input validation, error handling against data loss, accessibility and calibration against hardware and production drift where needed.
+- Follow the project's test requirements and `working-rules` regardless of line count. Reuse coverage that proves the contract. Add missing cases before implementation.
+- Follow `dependency-policy` for external packages. When a dependency misses a requirement, use `dependency-audit` to assess replacement, removal or a narrower use before custom code.
 
-Before generating the main implementation of an unproven method, require a small runnable check that records a feasibility number or a failure verdict.
+## First-party packages
 
-Before adding a new library directory or first-party package, stop until one applies:
-- one product owns the contract and is the only caller: keep source in that tree;
-- a second in-repo caller, or no product runtime: unpublished in-repo package (own manifest, own tests, path-linked, 0.x, registry publish blocked);
-- a second repository or registry consumer: extract, publish, then follow dependency-policy.
-
-Rules:
-- match the language of the directory you are changing (see Preferred stack and tools above);
-- match the tree's structural height; a consistent absence of a layer is a convention; do not introduce a second pattern for the same job;
-- no abstractions unless three real variations need them; drop unused public methods;
-- no new dependency when stdlib, the framework for this tree, or an installed dependency suffices;
-- when measured load or a named requirement shows an existing dependency no longer fits, reassess through dependency-audit before writing custom replacement code; custom stays last after replace, remove, and narrow first-party options;
-- no boilerplate the task did not ask for;
-- deletion over addition; boring over clever; fewest files that stay readable;
-- when a request sounds overbuilt, ask whether a simpler existing path already covers it;
-- when two stdlib approaches are the same size, pick the edge-case-correct one; less code is not an excuse for a flimsier algorithm or a missed performance or resource budget;
-- document deliberate shortcuts with an intent comment: name the known ceiling (global lock, O(n^2) scan, naive heuristic) and the upgrade path when that ceiling matters.
-
-Not optional even when minimizing scope:
-- input validation at trust boundaries;
-- error handling that prevents data loss;
-- security and accessibility;
-- calibration against real hardware and production drift when the platform ideal is not the spec;
-- anything explicitly requested in the task or ticket;
-- tests for non-trivial behavior per @spec/README.md; trivial one-liners need no new spec.
-
-Related: `efficiency-priorities` owns the always-on order performance then resources then less code; `preferred-stack` covers native-first language choice and proximity when no tree language owns the path yet; `keep-the-work` covers the failed place after a refusal; `dependency-policy` covers third-party registry packages, upgrade impact, and fitness reassessment before custom replacement; `infer-conventions` encodes how this tree writes as checks.
+- Keep code in the sole product that uses it.
+- For a second caller in the repository or code without a product runtime, use an unpublished path dependency with its own manifest, tests and 0.x version. Block registry publication.
+- For a second repository or registry consumer, extract and publish the package and follow `dependency-policy`.
 <!-- pray:bf7304a6 -->
 
 <!-- pray:120c3507 -->
@@ -217,12 +186,12 @@ Related: `planned-release` names commitment, collection period, period label, an
 <!-- pray:f528eeca -->
 ## Preferred stack and tools
 
-- native-first means: name the nearest semantic authority for the job (CPU and OS ABI, browser host, language runtime, database engine, GPU pipeline, build or cluster orchestrator, game or media engine, and similar), then prefer a language whose ordinary execution form lives there
+- native-first means: name the nearest semantic authority for the job (CPU and OS ABI, browser host, language runtime, database engine, GPU pipeline, build or cluster orchestrator, game or media engine, and similar), then prefer a language that normally executes there
 - a portable sandbox, managed VM guest, or engine guest is not OS-native when the job is that host's contract
 - match the language of the directory you are changing; follow the matching language pack when the project composes one
 - when starting a new tree or an independent package with no owning language yet, choose by nearest authority and proximity band; ask only when two candidates sit in the same band and the choice changes the outcome; record language, authority, band, and why not a closer option
 - house shortcuts when proximity and team practice agree: ruby for web application and API work; elixir for concurrent and distributed systems on the BEAM; rust for system programming and performance-critical native code; javascript, html, css for the browser document and style surface
-- humane and accessible visual-surface principles for UI/UX, and for clear communication of intent and feedback; label icon-only controls; hide decorative duplicates from the accessibility tree
+- make controls accessible and show what each action does and whether it succeeded; label icon-only controls; hide decorative duplicates from the accessibility tree
 - when the change presents a screen, document, or other person-facing surface, name that surface in the work product (reply, pull request, live-work note) and record a visual assessment: hierarchy, copy, interactive states, empty/loading/error, a narrow surface, and whether a person can finish the task; record what was assessed and what remains for a human; skip and say so when there is no such surface
 - pictures, previews, tickets, and chat threads are source locators for that signal; the assessment is the running product plus the written need
 - product-contract and architecture work stay distinct from this visual-surface assessment
@@ -237,14 +206,13 @@ Related: the `preferred-stack` skill owns proximity bands and the selection proc
 <!-- pray:d3b0d939 -->
 ## IO simulation
 
-- when a product depends on live IO from an external virtual or physical service, ship a simulation of that plant that speaks the same protocol the product already uses;
-- give the simulation a control UI so a person can set the parameters that produce that IO while using the product: position, clock, amount, device state, and faults;
-- injectable faults: unavailable, slow, valid but false, stale, protocol meaning change, partition, clock disagreement, reset, freeze, drift, duplicated command, command after timeout, reconnect replay, two authorities, obsolete operator display;
-- keep the product on its production adapter; the simulation is a plant the adapter talks to;
-- point the product at a vendor station when that station already covers those parameters (testmode dashboards, device emulator extended controls);
-- a library that only answers request and response has no plant, so it does not need this workbench.
+When a product depends on external device or service IO, provide a simulator that implements the same protocol. Connect the production adapter to the simulator. Use vendor test controls instead when they cover the required inputs and faults. A request-response library without an external process to simulate needs no control panel.
 
-Related: `engineering-audit` enumerates those boundary conditions; `finite-state-machines` models the plant lifecycle; `preferred-stack` covers humane control UI; `minimal-implementation` still requires later calibration on real hardware.
+- Let the operator adjust position, time, amount, device state and faults while using the product.
+- Describe the simulated process, transmitted values and displayed state separately. For example, a device can report an earlier position after the simulated position changes.
+- Support fault injection for unavailable or slow responses, valid but incorrect values, stale data, changed protocol semantics, partitions, clock offsets, resets, stalled updates, drift, duplicate commands, commands received after timeout, replay on reconnect, conflicting authorities and outdated displays.
+
+Use `finite-state-machines` for state transitions, `engineering-audit` for boundary checks and `preferred-stack` for accessible controls. Follow `minimal-implementation` for calibration on real hardware.
 <!-- pray:d3b0d939 -->
 
 <!-- pray:ca94e22d -->
@@ -258,11 +226,11 @@ Related: `engineering-audit` enumerates those boundary conditions; `finite-state
 - Delete filler, marketing claims, invented objections, empty contrasts, and repetition. Retain action, scope, conditions, limits, rationale, and evidence.
 - Do not invent thresholds, mechanisms, or results. Name missing decisions or evidence; preserve necessary negation and uncertainty.
 - Audit prose in passes: run format checks, inspect meaning in context, then verify authorized edits against sources and nearby instructions. Stop when no material issue remains or record what blocks review. Treat scores and automated matches as review cues.
-- Keep agency on the person who acts. Tools and processes do mechanical work.
-- Technical names, APIs, CLI verbs, RFC titles, identifiers, and UI copy use instrument and protocol terms: check-in, last-seen, probe, monitor, expected tick. Keep body and organism metaphors out of contracts and code. HTTP `/health` stays the liveness probe until a later RFC.
+- Attribute decisions and experiences to people. Describe computers, software and simulations by inputs, operations, outputs and observable states. Do not assign them anatomy, biological functions, feelings or intent.
+- Apply this check to prose, UI text, code, APIs, CLI verbs and RFC titles. Use protocol terms such as check-in, last-seen, probe, monitor and expected tick. Preserve exact identifiers. HTTP `/health` remains the process probe until a later RFC.
 - Keep paragraph flow, give each sentence one point, and remove repeated claims.
 - Use `claims-audit` for material external claims, quotations, dates, or research summaries.
-- Signed tracker comments speak as the account holder to the named person. Keep chat in chat. Use a greeting, short body, close, and tracker identity name; first person for their work.
+- Write signed tracker comments as the account holder addressing the named person. Keep chat in chat. Use a greeting, short body, close, and tracker identity name; first person for their work.
 - Cite only publicly checkable sources. Keep confidential traces, unique working locators, and unverifiable session evidence in chat. Do not post source material without the person's consent.
 - Use one primary commit, pull request, or release link. Comment only when asked; do not close, assign, or reopen unless asked.
 
@@ -280,7 +248,7 @@ Treat checkable facts, quotations, dates, quantities, and causal statements as c
 - Keep statement, domain, and quantifiers on a formal claim. Freeze quantities from the producing artifact. A later file does not prove an earlier check.
 - Run the claims-audit skill when asked to verify, fact-check, or research checkable claims, or when prose under edit states material external facts, quotations, dates, or research summaries.
 
-Related: `writing-prose` covers voice and quality constructs; `engineering-audit` covers code and pipeline behavior; `derivation-audit` covers symbolic derivation when a consumer asks for that job.
+`writing-prose` covers voice and quality constructs. `engineering-audit` covers product and pipeline behavior. `derivation-audit` covers symbolic derivations. Use `contract-audit` to compare a written software contract with its formalization or implementation.
 <!-- pray:d893ab3d -->
 
 <!-- pray:b1ea9b07 -->
@@ -288,7 +256,7 @@ Related: `writing-prose` covers voice and quality constructs; `engineering-audit
 
 Significant user-facing contract changes start as an RFC. Skip a bugfix, typo, or refactor that leaves those contracts in place.
 
-Claim `rfcs/ids/NNNN` before writing `rfcs/NNNN-slug.md`. Copy `rfcs/0000-template.md`. Omit unused header fields and empty sections. Implementation PRs cite `RFC-NNNN`. Numbering bands, isolation, and extra product tests live in `rfcs/README.md`. Follow the rfc-process skill. Product RFCs specify a design. Version numbers belong in changelogs. Keep existing RFC numbers. RFC titles, registrar names, and identifiers use instrument and protocol words; body and organism metaphors stay out of contracts and code.
+Claim `rfcs/ids/NNNN` before writing `rfcs/NNNN-slug.md`. Copy `rfcs/0000-template.md`. Omit unused header fields and empty sections. Implementation PRs cite `RFC-NNNN`. See `rfcs/README.md` for numbering bands, isolation and extra product tests. Follow the rfc-process skill. Product RFCs specify a design. Version numbers belong in changelogs. Keep existing RFC numbers. Use instrument and protocol terms for titles, registrar names and identifiers. Follow `writing-prose` for computers and simulations.
 <!-- pray:b1ea9b07 -->
 
 <!-- pray:08c294fb -->
@@ -317,8 +285,6 @@ Claim `rfcs/ids/NNNN` before writing `rfcs/NNNN-slug.md`. Copy `rfcs/0000-templa
 <!-- pray:48e8a6b3 -->
 ## Collaboration workflow
 
-- record durable project value in the live-work queue, including shared guidance or skill improvements;
-- keep only decision-bearing material; omit generic notes, copied chat, and filler;
-- use the lightest trace that preserves context; design-only work needs no branch unless implementation starts; put exploration under `docs/plans`;
-- follow docs-conventions for `docs/` and `usr/`; use infer-conventions when encoding how this tree writes.
+- Record decisions and open work, including guidance improvements, in `docs/issues`. Omit chat transcripts and routine updates. Keep design exploration in `docs/plans` until an issue opens. No branch is needed for exploration.
+- Follow `docs-conventions`. Keep temporary coordination in the task thread or an ignored local note. Use `worktree-handoff` when transferring work between checkouts and `infer-conventions` when encoding repository conventions.
 <!-- pray:48e8a6b3 -->

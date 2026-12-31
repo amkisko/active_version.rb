@@ -10,4 +10,6 @@ If a named object changes, list direct consumers, indirect consumers, and form-s
 
 Trace raw input to intermediates to the number a person is shown. Hardcoded table cells are findings. Skip when the tree has no data path.
 
+When a reported number must equal the result of a stated mathematical or numeric rule, use `contract-audit` for the implementation path.
+
 A later artifact does not prove an earlier gate. When a gate fails, downstream artifacts are dirty even if they still exist. When code or a document says similarly, same as, or exactly as in, require a diff of what changed and a re-check of those lines.

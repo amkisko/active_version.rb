@@ -18,7 +18,7 @@ description: >-
 
 # Dependency audit
 
-Use when adding, changing, or removing a direct dependency; when asked for a supply-chain review, lockfile health check, or whether dependencies are safe and current; when asked what should be upgraded, removed, replaced, or absorbed; when asked to record that audit; when ordinary work exposes a plausible vulnerability or exploitation signal involving a package; or when measured load or a named requirement shows a dependency no longer fits.
+Use when adding, changing, or removing a direct dependency; when asked for a supply-chain review, lockfile review, or whether dependencies are safe and current; when asked what should be upgraded, removed, replaced, or absorbed; when asked to record that audit; when ordinary work exposes a plausible vulnerability or exploitation signal involving a package; or when measured load or a named requirement shows a dependency no longer fits.
 
 Choose the smallest matching path:
 

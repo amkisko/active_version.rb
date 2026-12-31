@@ -4,7 +4,7 @@ Apply the scope rules in `engineering-audit.md`. Keep the same finding fields as
 
 ## Time versus utilization
 
-Time behaviour lives in dimension 6 and hot-path mode: latency, throughput, RAIL, Big-O, N+1. Resource utilization is separate: memory, CPU, storage, network, electricity. Capacity is the named ceiling the product documents and measures against.
+Dimension 6 and hot-path mode cover latency, throughput, RAIL, Big-O, N+1. Resource utilization is separate: memory, CPU, storage, network, electricity. Capacity is the named ceiling the product documents and measures against.
 
 ## Measure first
 
@@ -16,7 +16,7 @@ Aim for the lowest numbers that still meet the product requirement. Large consum
 
 ## Shared hardware
 
-Ask whether this tree's memory, CPU, storage, network, or energy use starves, delays, or evicts other software on the same machine, container, phone, or plant. Until co-location is measured, that claim is inference.
+Ask whether this tree's memory, CPU, storage, network, or energy use prevents resource allocation, delays execution or causes eviction of other processes on the same host, container, phone or controller. Until co-location is measured, that claim is inference.
 
 ## What to name
 

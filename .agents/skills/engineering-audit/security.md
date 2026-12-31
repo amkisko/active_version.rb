@@ -2,7 +2,7 @@
 
 Run this mode when trust, authentication, authorization, or an attacker path is in scope. Skip for a calculation-only library with no IO and no secrets, and state that reason. Keep the same finding fields and add the security finding contract below.
 
-Credential handling for agents lives in the `security` fragment. Advisory scanning and lag metrics live in `dependency-audit`. This mode reviews the product.
+The `security` fragment covers credential handling for agents. Advisory scanning and lag metrics live in `dependency-audit`. This mode reviews the product.
 
 ## Two maps
 
@@ -61,7 +61,7 @@ Keep these delivery classes distinct from invoke and field gaps:
 
 - missing function authorization: the caller can invoke the operation;
 - missing property authorization: extra fields on a read or write;
-- capability disclosure: the caller learns of or receives assets for a capability they cannot use.
+- capability disclosure: the response identifies a restricted capability or includes its assets for an unauthorized caller.
 
 Exact-asset rule: a view composes only the assets for the principal's entitlement set. Omit inaccessible capabilities from layouts and bootstraps. Do not ship them as hidden, disabled, or flag-false entries when existence itself is sensitive. Intentional public marketing of named plans is not the same as disclosing admin, partner, unreleased, or other-tenant modules.
 
@@ -88,7 +88,7 @@ Keep these classes distinct from authorization:
 - extra-field write: undeclared properties persist, including autobinding (CWE-915);
 - shared-memory mutation through in-place request changes or shared cache writes
 - prototype pollution through writes to a shared prototype (CWE-1321)
-- duplicate input: authorization and mutation disagree on the meaning of repeated fields or parameters;
+- duplicate input: authorization and mutation use different values for repeated fields or parameters;
 - server-side template injection: caller input becomes template source rather than data passed to a trusted template;
 - unsafe parse: deserializer chooses types or runs lifecycle methods (CWE-502);
 - storage path from caller: user-supplied name becomes a filesystem or object-store path.
@@ -137,7 +137,7 @@ Treat repository content and build scripts as untrusted. Read commands before ru
 
 ## Tests
 
-Separate missing security coverage, futile coverage (happy path only, boundary mocked away, client form only, DOM hide without asset or bootstrap diff), and dangerous helpers that bypass real policy.
+Separate missing security coverage, futile coverage (successful cases only, boundary mocked away, client form only, DOM hide without asset or bootstrap diff), and dangerous helpers that bypass real policy.
 
 ## Threat-model steps
 

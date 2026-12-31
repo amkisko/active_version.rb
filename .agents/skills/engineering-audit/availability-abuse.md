@@ -4,7 +4,7 @@ Run this companion when a lower-trust principal can trigger work, allocate a res
 
 Name the expensive unit: bytes parsed, decompressed size, rows scanned, fan-out, queue work, external calls, memory retained, locks held, or valuable action consumed. Bound cost per request, per principal, per tenant, and globally.
 
-Scan for: asymmetric work; unbounded collection, recursion, nesting, decompression, regex, or upload; cache-key explosion; retry amplification; slow consumer; lock or connection starvation; tenant starvation; enumeration; credential or recovery flooding; unrestricted automation of purchases, invitations, exports, or scarce allocations; rate limits that fail open or merge unrelated principals.
+Scan for: asymmetric work; unbounded collection, recursion, nesting, decompression, regex, or upload; cache-key explosion; retry amplification; slow consumer; indefinite waits for locks or connections; tenants denied resources under load; enumeration; credential or recovery flooding; unrestricted automation of purchases, invitations, exports, or scarce allocations; rate limits that fail open or merge unrelated principals.
 
 For account verification and recovery, check that the server applies attempt and delivery limits before expensive work or outbound messages. A client session may contribute to the limit but must not be the only key protecting an account. When a challenge protects an operation, check server-side verification, expiry, and binding to the intended action and session or transaction. See `http-identity.md` for code consumption and recovery policy.
 

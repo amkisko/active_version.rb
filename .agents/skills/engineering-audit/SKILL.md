@@ -6,7 +6,7 @@ description: >-
   reconnect, resume, or restart. Also use for engineering audits, systems
   reviews, hot-path and Big-O analysis, pipeline inspection, resource and
   budget, trace and identification, product-surface,
-  privacy, performance, observability, security, contract, learned-systems,
+  privacy, performance, observability, security, protocol and API contracts, learned-systems,
   and lineage reviews. Also use after dependency dispositions when a hardening
   episode needs ranked candidates before pressure-benchmarking, or when asked
   to audit then fix iteratively. Audit passes stay read-only. Start
@@ -16,7 +16,7 @@ description: >-
 
 # Engineering audit
 
-Use when asked for an engineering audit, systems review, hot-path analysis, Big-O review, pipeline-style inspection, resource and budget review, trace and identification review, a product-health pass, or ranked candidates after dependency dispositions in a hardening episode (before pressure-benchmarking).
+Use when asked for an engineering audit, systems review, hot-path analysis, Big-O review, pipeline-style inspection, resource and budget review, trace and identification review, a product review, or ranked candidates after dependency dispositions in a hardening episode (before pressure-benchmarking).
 
 Read `engineering-audit.md` in this skill directory for scope, stage checks, mode selection, finding format, and ranking. For a request about recovery from an interruption, also read `application-reliability.md` and follow the focused scope in the core.
 

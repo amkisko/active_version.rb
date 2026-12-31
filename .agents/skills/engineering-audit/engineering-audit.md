@@ -1,12 +1,12 @@
 # Engineering audit (pipeline + evidence)
 
-Use when asked for an engineering audit, systems review, hot-path analysis, Big-O review, pipeline-style inspection, resource and budget review, trace and identification review, or a product-health pass (presentation, application reliability, privacy, performance, observability, security, contracts, learned systems).
+Use when asked for an engineering audit, systems review, hot-path analysis, Big-O review, pipeline-style inspection, resource and budget review, trace and identification review, or a product review (presentation, application reliability, privacy, performance, observability, security, contracts, learned systems).
 
 ## Scope
 
 For a focused application-reliability request, scope the audit to the named flow and interruption. Use the stage checks and modes needed to establish the outcome. Apply boundary and control checks at the interrupted interface when applicable. Check resource budgets or trace and identification when the request, recovery contract, or evidence calls for them. Record the scope so the report describes the flow actually reviewed.
 
-For all other engineering audits, run boundary and control mode when the system talks to external services, devices, operators, or physical actuators. Run resource and budget mode and trace and identification mode for each executable tree. Record when a mode's prerequisite is absent.
+For all other engineering audits, run boundary and control mode when the system exchanges data with external services, devices, operators, or physical actuators. Run resource and budget mode and trace and identification mode for each executable tree. Record when a mode's prerequisite is absent.
 
 Optional modes below skip when the product has no matching surface. Skip and state the reason. Do not name frameworks, catalogues, or vendor tools in findings unless the audience is engineering and the tree already depends on them.
 
@@ -40,8 +40,8 @@ Scan for:
 4. redundancy and tangled ownership;
 5. code quality and organization that hurts maintenance;
 6. asymptotic and hot-path shape (N+1 queries, repeated scans, probable O(n^2) regions);
-7. purpose and ownership (ground dead-code claims with tree and search evidence);
-8. language-native features the code fights instead of using.
+7. purpose and ownership (support claims of unused code with tree and search evidence);
+8. custom code that duplicates language features.
 
 ## Indicators
 
@@ -49,7 +49,7 @@ Every finding lands in a category (audit type, pipeline stage, or severity band)
 
 Unmeasured claims include the exact check that would make them measurable next run.
 
-Lag of third-party packages (libyears or equivalent) lives in `dependency-audit`, not here.
+Use `dependency-audit` for third-party package lag (libyears or equivalent).
 
 ## Test quality
 
@@ -63,7 +63,7 @@ Cache and derived state: name the authoritative state, every serving copy, and w
 
 Database: N+1 queries, unbounded result sets, missing indexes, lock contention, tenant or shard skew hotspots, extra columns written from undeclared fields. A hot path must not list or enumerate when a probe would do.
 
-Queue and worker: retry storms, poison jobs, duplicate work, drain rate versus enqueue rate, starvation, head-of-line blocking, missing backpressure, idempotency gaps, request-local context read at perform that was not captured at enqueue, destination failure retried as if our code failed. Measure the distance between the latest committed item and the worker cursor, and treat unexplained waiting as a finding.
+Queue and worker: retry storms, jobs that fail on every attempt, duplicate work, drain rate versus enqueue rate, indefinite postponement, head-of-line blocking, missing backpressure, idempotency gaps, request-local context read at perform that was not captured at enqueue, destination failure retried as if our code failed. Measure the distance between the latest committed item and the worker cursor, and treat unexplained waiting as a finding.
 
 A proxy that terminates TLS, authenticates callers, or transfers request or response bodies must identify its role in each request trace.
 
@@ -77,9 +77,9 @@ Ask where work waits, repeats, bottlenecks, or amplifies; where load skews; wher
 
 Run this mode when the audited system has external services, devices, operators, or physical actuators. Skip it for a library with no IO. Keep the same finding fields. Optional extra fields when they help: who commanded what; how the command went wrong (missing, harmful, mistimed, held too long); which state (intended, commanded, reported, inferred, physical).
 
-Shared trust matters more than how many integrations you count. One identity or unlock service that every actuator trusts fails everyone together; many independent read-only feeds usually do not.
+Identify shared points of failure. If every actuator requires the same authorization service, a single outage can disable them all.
 
-Sketch who commands whom, what feedback returns, and who is allowed to command a physical or identity-changing action. Then for each command (send, unlock, bind identity, show results, type a device message):
+Trace each command from its source to the receiving device or service. Record the feedback path and who can authorize physical actions or identity changes. Then for each command (send, unlock, bind identity, show results, type a device message):
 
 - required command not sent;
 - harmful command sent;
@@ -88,17 +88,17 @@ Sketch who commands whom, what feedback returns, and who is allowed to command a
 
 At each interface, try: no message, duplicate, stale, late, wrong identity, wrong unit or encoding, wrong destination, other than the intended device or person.
 
-Name five states when they can diverge without an alarm: intended, commanded, reported, inferred, observed physical. Software consensus against a disagreeing physical process is higher danger than a clean crash.
+Name five states when they can diverge without an alarm: intended, commanded, reported, inferred, observed physical. When all software reports match but differ from the physical state, an operator may act on incorrect data without a failure indication.
 
-Ask whether any safety check is independent of the integration it polices. A freeze, match, or occupancy bit that lives inside the same shop or device path only checks that path.
+Check whether an independent source confirms the physical state. A freeze, match or occupancy flag from the same device path checks only that path.
 
-Ask about hazards from a correctly functioning dependency whose assumptions are false: label uniqueness, occupancy listing freshness, a sensor or classifier outside its training conditions.
+Check whether the integration requires unique labels, current occupancy records or inputs within the calibration or training range. Identify the consequences if any condition fails even when the dependency operates as specified.
 
-Ask who remains operational after partial failure, and whether two commanders can both believe they own the same lock, order, or identity.
+After a partial failure, identify which controllers can still issue commands. Check whether two controllers can each record exclusive control of the same lock, order or identity.
 
-A logically valid command that moves a lock, types a scale, or labels a sample is a safety and privacy event. Hand spoofable identity keys and missing TLS verify to security review mode (`security.md`).
+Review safety and privacy when a valid command actuates a lock, enters a scale reading or labels a sample. Use security review mode (`security.md`) for spoofable identity keys or missing TLS verification.
 
-Human: can an operator or customer act on a stale or colliding label, tell empty, occupied, refused, or never-synced apart, and still operate on the place they used (URL, document, screen, command, query) after a refusal.
+Can an operator or customer act on an outdated or ambiguous label? Can they distinguish empty, occupied, refused and never synchronized states? After a refusal, can they continue at the same URL, document, screen, command or query?
 
 When the product has a place the person can return to, also ask:
 
@@ -106,7 +106,7 @@ When the product has a place the person can return to, also ask:
 - auth return URL that can open-redirect;
 - signed-in 403 bounced to login;
 - a recovery action that confirms a resource a 404 was meant to hide;
-- error-body status that disagrees with the HTTP line;
+- status in the error response that differs from the HTTP status code;
 - delayed redirect with no chance to stay;
 - deep link, live refresh, reconnect, or navigation that replaces in-progress work without a chance to stay;
 - ephemeral notice or a replacement home as the only blocking-error surface;
@@ -119,7 +119,7 @@ When the product has a place the person can return to, also ask:
 - system-initiated recreation that drops the screen and in-progress answers;
 - file control empty after other fields fail.
 
-Related: `io-simulation` injects those interface faults in a plant; `finite-state-machines` names digital and physical lifecycles; `keep-the-work` keeps that place and in-progress work usable after a refusal.
+Related: `io-simulation` injects faults at simulated device and service interfaces; `finite-state-machines` models digital and physical state transitions; `keep-the-work` keeps that place and in-progress work usable after a refusal.
 
 ## Resource and budget mode
 
@@ -142,6 +142,8 @@ Skip any mode that does not apply and state that reason. Procedure in the named 
 - Contract (`contracts.md`): run when publishes or consumes a protocol, API, or event contract
 - Learned systems (`learned-systems.md`): run when generative model, retrieval corpus, or tool-calling agent
 - Lineage (`lineage.md`): run when named object, contract field, or reported number; skip when no data path and no published contract
+
+Use `contract-audit` when available to compare a written behavioral or numerical rule with a formal model, proof or implementation. Continue with lineage for reported numbers.
 
 CVE reachability and package lag: `dependency-audit`. Place after refusal: boundary mode above and `keep-the-work`.
 

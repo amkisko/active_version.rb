@@ -44,6 +44,8 @@ When a claim is an identity, an implication, or a solver or test result, keep th
 
 A cited standard or theorem used as support needs a recorded statement with its hypotheses, not a name-drop.
 
+Use `contract-audit` to check whether a formal specification, proof or implementation covers the requirements stated in the text.
+
 ## Freeze
 
 Quantities that come from code or experiments stay unverifiable until they are frozen from those artifacts. Do not hand-edit the freeze. The same quantity in two artifacts is one claim; mismatch is a fail. A chat "done" is not evidence; the producer artifact on disk is. A freeze older than the source it describes is stale; re-freeze before more prose. A figure or table must exist and support the stated claim. A superiority or "better than" claim needs a named baseline and a robustness or sensitivity check. Do not auto-fill a human judgment field; leave a visible gap.
